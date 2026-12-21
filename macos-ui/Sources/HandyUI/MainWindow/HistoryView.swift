@@ -203,7 +203,6 @@ struct HistoryView: View {
                                         .labelStyle(.iconOnly)
                                 }
                                 .help(t("Stop Watching"))
-                                .disabled(ramOnly)
                             }
                         }
                     }

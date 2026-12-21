@@ -445,6 +445,8 @@ struct L10n: Sendable, Equatable {
         "Fast silence (ms)": "Короткая пауза (мс)",
         "File": "Файл",
         "File Transcription Failed": "Ошибка транскрипции файла",
+        "Speaker Detection Failed": "Не удалось определить говорящих",
+        "Meeting Notes Failed": "Не удалось создать заметки встречи",
         "Could not load dictation settings.": "Не удалось загрузить настройки диктовки.",
         "Could not save dictation settings. Try again.": "Не удалось сохранить настройки диктовки. Попробуйте ещё раз.",
         "Enter an HTTP or HTTPS endpoint without URL credentials or a fragment.": "Введите адрес HTTP или HTTPS без имени пользователя, пароля и фрагмента URL.",

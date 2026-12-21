@@ -771,7 +771,7 @@ impl Control {
                 }
                 let args: IdArgs = decode(arguments)?;
                 let jobs = app.state::<Arc<TranscriptionJobManager>>();
-                jobs.cancel(args.id);
+                jobs.cancel(args.id).map_err(ApiError::internal)?;
                 app.state::<Arc<HistoryManager>>()
                     .delete_entry(args.id)
                     .await
@@ -797,7 +797,9 @@ impl Control {
                     id: i64,
                 }
                 let args: IdArgs = decode(arguments)?;
-                app.state::<Arc<TranscriptionJobManager>>().cancel(args.id);
+                app.state::<Arc<TranscriptionJobManager>>()
+                    .cancel(args.id)
+                    .map_err(ApiError::internal)?;
                 crate::events::publish_history_changed(app, args.id);
                 Ok(json!({"ok": true, "id": args.id}))
             }

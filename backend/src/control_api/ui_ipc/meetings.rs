@@ -4,6 +4,7 @@ use crate::{
     managers::{
         history::HistoryManager, model::ModelManager, transcription_jobs::TranscriptionJobManager,
     },
+    notices::{self, Notice, NoticeCode, NoticeSource},
     settings::{get_settings, with_disk_job_settings, AppSettings},
 };
 use anyhow::{ensure, Context, Result};
@@ -369,7 +370,9 @@ pub(super) async fn dispatch(
         ("DELETE", "") => {
             cancel(&SPEAKERS, id);
             cancel(&NOTES, id);
-            app.state::<Arc<TranscriptionJobManager>>().cancel(id);
+            app.state::<Arc<TranscriptionJobManager>>()
+                .cancel(id)
+                .map_err(ApiError::internal)?;
             history(app)
                 .delete_entry(id)
                 .await
@@ -710,27 +713,40 @@ async fn save_result(
     result: Result<String>,
 ) {
     let history = history(app);
+    let succeeded = result.is_ok();
     let update = db(path, move |conn| {
         with_disk_job_settings(|| {
             if cancel.is_cancelled() || history.ensure_disk_jobs_allowed().is_err() {
-                return Ok(());
+                return Ok(0);
             }
             let (success, failure) = analysis.statements();
-            match result {
-                Ok(value) => {
-                    conn.execute(success, params![value, id])?;
-                }
+            let rows = match result {
+                Ok(value) => conn.execute(success, params![value, id])?,
                 Err(error) => {
                     log::warn!("Analysis failed for meeting {id}: {error}");
-                    conn.execute(failure, [id])?;
+                    conn.execute(failure, [id])?
                 }
-            }
-            Ok(())
+            };
+            Ok(rows)
         })
     })
     .await;
-    if let Err(error) = update {
-        log::warn!("Meeting analysis could not be saved: {}", error.1);
+    let (source, code) = match analysis {
+        Analysis::Speakers => (
+            NoticeSource::MeetingSpeakers,
+            NoticeCode::MeetingSpeakersFailed,
+        ),
+        Analysis::Notes => (NoticeSource::MeetingNotes, NoticeCode::MeetingNotesFailed),
+    };
+    match update {
+        Ok(0) => {}
+        Ok(_) if succeeded => notices::clear(app, source),
+        outcome => {
+            if let Err(error) = outcome {
+                log::warn!("Meeting analysis could not be saved: {}", error.1);
+            }
+            notices::raise(app, Notice::new(code, source));
+        }
     }
     *analysis
         .slot()
@@ -816,6 +832,51 @@ mod tests {
             allow_http_upload: true,
         };
         (dir, history, args)
+    }
+
+    #[tokio::test]
+    async fn analysis_success_clears_only_its_own_failure_notice() {
+        let (dir, history, args) = import_fixture();
+        let path = dir.path().join("history.db");
+        let mut conn = connection(&path).unwrap();
+        let id = save_meeting(&mut conn, &history, &args, &args.title)
+            .unwrap()
+            .id;
+        let app = Backend::new();
+        app.manage(Arc::new(history));
+        app.manage(notices::NoticeStore::default());
+        let active = || notices::get_active_notices(app.state());
+        for analysis in [Analysis::Speakers, Analysis::Notes] {
+            save_result(
+                analysis,
+                &app,
+                path.clone(),
+                id,
+                CancellationToken::new(),
+                Err(anyhow::anyhow!("private provider error")),
+            )
+            .await;
+        }
+        assert_eq!(
+            active()[0],
+            Notice::new(NoticeCode::MeetingNotesFailed, NoticeSource::MeetingNotes)
+        );
+        save_result(
+            Analysis::Notes,
+            &app,
+            path,
+            id,
+            CancellationToken::new(),
+            parse_notes(r#"{"summary":"Plan","action_items":[],"decisions":[]}"#),
+        )
+        .await;
+        assert_eq!(
+            active(),
+            vec![Notice::new(
+                NoticeCode::MeetingSpeakersFailed,
+                NoticeSource::MeetingSpeakers
+            )]
+        );
     }
 
     #[test]

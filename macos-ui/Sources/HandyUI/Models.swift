@@ -679,6 +679,8 @@ enum NoticeTitles {
         case "NoModelSelected": return "No Model Selected"
         case "PostProcessFailed": return "Pasted Without Post-Processing"
         case "FileTranscriptionFailed": return "File Transcription Failed"
+        case "MeetingSpeakersFailed": return "Speaker Detection Failed"
+        case "MeetingNotesFailed": return "Meeting Notes Failed"
         case "FilePostProcessFailed": return "Transcribed Without Post-Processing"
         case let value? where !value.isEmpty:
             return value.replacingOccurrences(

@@ -65,7 +65,10 @@ pub(crate) fn apply_project_vocabulary(settings: &mut AppSettings, document: &Pa
             }
             LearningTarget::Replacement => {
                 let rule = item.replacement();
-                // Project rules override equivalent global rules for this document.
+                let pattern = rule.pattern.to_lowercase();
+                settings.replacement_rules.retain(|existing| {
+                    existing.is_regex || existing.pattern.to_lowercase() != pattern
+                });
                 settings.replacement_rules.insert(0, rule);
             }
             LearningTarget::Observation => {}
@@ -77,6 +80,36 @@ pub(crate) fn apply_project_vocabulary(settings: &mut AppSettings, document: &Pa
 mod tests {
     use super::*;
     use crate::audio_toolkit::text::apply_replacement_rules;
+
+    #[test]
+    fn project_replacement_is_not_rewritten_by_the_global_rule() {
+        let mut settings = AppSettings::default();
+        let item = LearnedCorrection {
+            id: "local".into(),
+            project: Some("/repo".into()),
+            mistaken: Some("hand tea".into()),
+            corrected: "Hand Tea SDK".into(),
+            target: LearningTarget::Replacement,
+            history_id: None,
+            history_timestamp: None,
+            owns_global_item: false,
+        };
+        settings.replacement_rules.push(ReplacementRule {
+            id: "global".into(),
+            pattern: "Hand Tea".into(),
+            replacement: "Handy".into(),
+            ..item.replacement()
+        });
+        settings.learned_corrections.push(item);
+        for (path, expected) in [("/repo/file", "Hand Tea SDK"), ("/other/file", "Handy")] {
+            let mut session = settings.clone();
+            apply_project_vocabulary(&mut session, Path::new(path));
+            assert_eq!(
+                apply_replacement_rules("hand tea", &session.replacement_rules),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn document_uses_only_its_most_specific_project() {

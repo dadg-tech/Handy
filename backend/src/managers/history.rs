@@ -634,16 +634,8 @@ impl HistoryManager {
         )?)
     }
 
-    pub(super) fn recover_watched_jobs(&self) -> Result<Option<VecDeque<i64>>> {
-        crate::settings::with_disk_job_settings(|| {
-            if self.ensure_disk_jobs_allowed().is_err() {
-                return Ok(None);
-            }
-            Self::unfinished_watched_jobs(&self.get_connection()?).map(Some)
-        })
-    }
-
-    fn unfinished_watched_jobs(conn: &Connection) -> Result<VecDeque<i64>> {
+    pub(super) fn recover_watched_jobs(&self) -> Result<VecDeque<i64>> {
+        let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
             "SELECT h.id FROM transcription_history h
              JOIN history_watched_folders w ON w.path = h.watch_folder
@@ -1560,7 +1552,7 @@ mod tests {
         drop(history);
 
         let restarted = history_for_recovery(temp.path(), false);
-        let expected = Some(VecDeque::from([queued.id, interrupted.id]));
+        let expected = VecDeque::from([queued.id, interrupted.id]);
         assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
         assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
         assert_eq!(
@@ -1575,7 +1567,7 @@ mod tests {
             .get_audio_file_path(&interrupted.file_name)
             .is_file());
         let private = history_for_recovery(temp.path(), true);
-        assert!(private.recover_watched_jobs().unwrap().is_none());
+        assert_eq!(private.recover_watched_jobs().unwrap(), expected);
         let mut settings = crate::settings::get_settings(&private.app_handle);
         settings.privacy_mode_ram_only = false;
         crate::settings::persist_settings(&private.app_handle, &settings).unwrap();
@@ -1624,7 +1616,7 @@ mod tests {
         restarted.set_watched_folder(&stopped_folder, true).unwrap();
         assert_eq!(
             restarted.recover_watched_jobs().unwrap(),
-            Some(VecDeque::from([resumable.id]))
+            VecDeque::from([resumable.id])
         );
         for id in [stopped.id, cancelled.id, resumable.id] {
             let entry = crate::runtime::block_on(restarted.get_entry_by_id(id))
@@ -1655,10 +1647,7 @@ mod tests {
         drop(history);
 
         let restarted = history_for_recovery(temp.path(), false);
-        assert_eq!(
-            restarted.recover_watched_jobs().unwrap(),
-            Some(VecDeque::new())
-        );
+        assert_eq!(restarted.recover_watched_jobs().unwrap(), VecDeque::new());
         assert!(restarted.import_source(legacy.id).is_err());
         let manual = restarted.queue_file_entry(&source, None).unwrap().unwrap();
         assert_eq!(restarted.import_source(manual.id).unwrap().path, source);
