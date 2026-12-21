@@ -8,6 +8,7 @@ jobs:
   release:
     runs-on: macos-26
     env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
@@ -15,8 +16,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Ensure Ninja is installed
-        run: command -v ninja >/dev/null || brew install ninja
       - name: Compute cache keys
         id: cache-keys
         run: |
@@ -27,8 +26,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
+          shared-key: release
           cache-on-failure: true
-      - uses: actions/cache@v4
+      - id: transcribe-cache
+        uses: actions/cache@v4
         with:
           path: ${{ env.HANDY_TRANSCRIBE_CACHE_DIR }}
           key: transcribe-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-keys.outputs.transcribe }}
@@ -38,6 +39,9 @@ jobs:
           key: swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-keys.outputs.swift }}-${{ hashFiles('macos-ui/Package.swift') }}
           restore-keys: |
             swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-keys.outputs.swift }}-
+      - name: Ensure Ninja is installed
+        if: steps.transcribe-cache.outputs.cache-hit != 'true'
+        run: command -v ninja >/dev/null || brew install ninja
       - run: ./scripts/check.sh
       - name: Import Developer ID certificate
         env:
