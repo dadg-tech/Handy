@@ -2045,12 +2045,32 @@ impl VerifiedInsertion {
     }
 }
 
+const UNDO_WINDOW: Duration = Duration::from_secs(600);
 static LAST_VERIFIED_INSERTION: Mutex<Option<VerifiedInsertion>> = Mutex::new(None);
 
 fn remember_verified_insertion(insertion: Option<VerifiedInsertion>) {
-    *LAST_VERIFIED_INSERTION
+    let mut last = LAST_VERIFIED_INSERTION
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = insertion;
+        .unwrap_or_else(PoisonError::into_inner);
+    let start_expiry = last.is_none() && insertion.is_some();
+    *last = insertion;
+    if start_expiry {
+        crate::runtime::spawn(async {
+            let mut delay = UNDO_WINDOW;
+            loop {
+                tokio::time::sleep(delay).await;
+                let mut last = LAST_VERIFIED_INSERTION
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some(current) = last.as_ref() else { break };
+                delay = UNDO_WINDOW.saturating_sub(current.inserted_at.elapsed());
+                if delay.is_zero() {
+                    *last = None;
+                    break;
+                }
+            }
+        });
+    }
 }
 
 async fn execute_voice_command(
@@ -2115,7 +2135,7 @@ async fn execute_voice_command(
             let previous = last
                 .as_ref()
                 .filter(|previous| {
-                    previous.inserted_at.elapsed() <= Duration::from_secs(600)
+                    previous.inserted_at.elapsed() < UNDO_WINDOW
                         && target.matches_snapshot(&previous.target)
                 })
                 .ok_or("The last insertion is no longer at the original caret")?;
