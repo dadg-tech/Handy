@@ -141,23 +141,6 @@ fn connection(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn add_meeting(conn: &mut Connection, id: i64, title: &str, capture_id: &str) -> Result<()> {
-    let tx = conn.transaction()?;
-    ensure!(
-        tx.execute(
-            "UPDATE transcription_history SET saved = 1 WHERE id = ?1",
-            [id]
-        )? == 1,
-        "History entry no longer exists"
-    );
-    tx.execute(
-        "INSERT INTO meetings (history_id, title, capture_id) VALUES (?1, ?2, ?3)",
-        params![id, title, capture_id],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
 fn meeting_list(conn: &Connection, query: &str) -> Result<Vec<MeetingListItem>> {
     let mut stmt = conn.prepare(
         "SELECT h.id, m.title, h.timestamp, h.transcription_text, m.speaker_names, m.notes
@@ -391,7 +374,7 @@ pub(super) async fn dispatch(
                 .delete_entry(id)
                 .await
                 .map_err(ApiError::internal)?;
-            crate::events::publish_history_changed(app);
+            crate::events::publish_history_deleted(app, vec![id]);
             Ok(ok)
         }
         ("POST", "speaker-name") => {
@@ -510,6 +493,69 @@ struct Import {
     allow_http_upload: bool,
 }
 
+struct SavedMeeting {
+    id: i64,
+    inserted: bool,
+}
+
+fn recording_file_name(capture_id: &str) -> String {
+    use std::fmt::Write;
+
+    // Keep SQLite's distinct capture IDs distinct on case-insensitive volumes.
+    let mut name = String::from("handy-meeting-");
+    for byte in capture_id.bytes() {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name.push_str(".wav");
+    name
+}
+
+fn save_meeting(
+    conn: &mut Connection,
+    history: &HistoryManager,
+    args: &Import,
+    title: &str,
+) -> Result<SavedMeeting> {
+    if let Some(id) = conn
+        .query_row(
+            "SELECT history_id FROM meetings WHERE capture_id = ?1",
+            [&args.capture_id],
+            |row| row.get(0),
+        )
+        .optional()?
+    {
+        return Ok(SavedMeeting {
+            id,
+            inserted: false,
+        });
+    }
+
+    let samples = read_wav_samples(&args.path)?;
+    ensure!(!samples.is_empty(), "Meeting recording has no audio");
+    // A retry replaces any WAV or partial file left before this capture's commit.
+    let entry = with_disk_job_settings(|| {
+        history.ensure_disk_jobs_allowed()?;
+        history.save_file_entry_with(
+            conn,
+            recording_file_name(&args.capture_id),
+            format!("Meeting-{}.wav", args.capture_id),
+            &samples,
+            true,
+            |tx, id| {
+                tx.execute(
+                    "INSERT INTO meetings (history_id, title, capture_id) VALUES (?1, ?2, ?3)",
+                    params![id, title, args.capture_id],
+                )?;
+                Ok(())
+            },
+        )
+    })?;
+    Ok(SavedMeeting {
+        id: entry.id,
+        inserted: true,
+    })
+}
+
 async fn import(app: &Backend, path: PathBuf, args: Import) -> Result<Value, ApiError> {
     if !args.allow_http_upload {
         return Err(ApiError(
@@ -538,35 +584,25 @@ async fn import(app: &Backend, path: PathBuf, args: Import) -> Result<Value, Api
     let app = app.clone();
     let id = db(path, move |mut conn| {
         let _permit = permit;
-        if let Some(id) = conn
-            .query_row(
-                "SELECT history_id FROM meetings WHERE capture_id = ?1",
-                [&args.capture_id],
-                |r| r.get(0),
-            )
-            .optional()?
+        let entry = save_meeting(&mut conn, &history(&app), &args, &title)?;
+        let jobs = app.state::<Arc<TranscriptionJobManager>>();
+        if entry.inserted {
+            jobs.queue_saved_file(entry.id);
+            crate::events::publish_history_changed(&app, entry.id);
+        } else if !jobs
+            .active_jobs()
+            .iter()
+            .any(|job| job.entry_id == entry.id)
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM transcription_history WHERE id = ?1
+                    AND transcription_text = '' AND job_outcome IS NULL)",
+                [entry.id],
+                |row| row.get::<_, bool>(0),
+            )?
         {
-            return Ok(id);
+            // The engine can stop after committing the import but before transcription finishes.
+            jobs.queue_saved_file(entry.id);
         }
-        let samples = read_wav_samples(&args.path)?;
-        ensure!(!samples.is_empty(), "Meeting recording has no audio");
-        let history = history(&app);
-        let entry = history.save_file_entry(
-            format!("handy-meeting-{}.wav", super::super::random_hex::<16>()?),
-            format!("Meeting-{}.wav", args.capture_id),
-            &samples,
-        )?;
-        let saved = with_disk_job_settings(|| {
-            history.ensure_disk_jobs_allowed()?;
-            add_meeting(&mut conn, entry.id, &title, &args.capture_id)
-        });
-        if let Err(error) = saved {
-            crate::runtime::block_on(history.delete_entry(entry.id))?;
-            return Err(error);
-        }
-        app.state::<Arc<TranscriptionJobManager>>()
-            .queue_saved_file(entry.id);
-        crate::events::publish_history_changed(&app);
         Ok(entry.id)
     })
     .await?;
@@ -767,24 +803,111 @@ mod tests {
         );
     }
 
+    fn import_fixture() -> (tempfile::TempDir, HistoryManager, Import) {
+        let dir = tempfile::tempdir().unwrap();
+        let history = HistoryManager::new_for_file_save_test(dir.path());
+        let capture_id = "00000000-0000-0000-0000-000000000001".to_owned();
+        let path = dir.path().join(format!("Meeting-{capture_id}.wav"));
+        crate::audio_toolkit::save_wav_file(&path, &[0.25; 16]).unwrap();
+        let args = Import {
+            path,
+            title: "Planning".to_owned(),
+            capture_id,
+            allow_http_upload: true,
+        };
+        (dir, history, args)
+    }
+
+    #[test]
+    fn meeting_import_rolls_back_both_rows_and_audio_when_commit_fails() {
+        let (dir, history, args) = import_fixture();
+        let mut conn = connection(&dir.path().join("history.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE commit_guard (id INTEGER PRIMARY KEY);
+            CREATE TABLE commit_check (
+                id INTEGER REFERENCES commit_guard(id) DEFERRABLE INITIALLY DEFERRED
+            );
+            CREATE TRIGGER reject_meeting_commit AFTER INSERT ON meetings BEGIN
+                INSERT INTO commit_check VALUES (NEW.history_id);
+            END;",
+        )
+        .unwrap();
+
+        assert!(save_meeting(&mut conn, &history, &args, &args.title).is_err());
+        assert!(history
+            .search_history(None, 10, None)
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(meeting_list(&conn, "").unwrap().is_empty());
+        assert_eq!(history.recordings_dir().read_dir().unwrap().count(), 0);
+
+        conn.execute_batch("DROP TRIGGER reject_meeting_commit;")
+            .unwrap();
+        let entry = save_meeting(&mut conn, &history, &args, &args.title).unwrap();
+        assert!(entry.inserted);
+        assert_eq!(meeting_list(&conn, "").unwrap()[0].history_id, entry.id);
+    }
+
+    #[test]
+    fn meeting_import_retry_replaces_interrupted_audio_and_reuses_committed_capture() {
+        let (dir, history, args) = import_fixture();
+        let path = dir.path().join("history.db");
+        let recording = history.get_audio_file_path(&recording_file_name(&args.capture_id));
+        std::fs::write(&recording, "abandoned WAV").unwrap();
+        std::fs::write(recording.with_extension("wav.partial"), "partial WAV").unwrap();
+
+        let mut conn = connection(&path).unwrap();
+        let entry = save_meeting(&mut conn, &history, &args, &args.title).unwrap();
+        assert!(entry.inserted);
+        let audio = read_wav_samples(&recording).unwrap();
+        assert_eq!(audio.len(), 16);
+        assert!((audio[0] - 0.25).abs() < 0.001);
+        assert_eq!(history.recordings_dir().read_dir().unwrap().count(), 1);
+
+        drop(conn);
+        std::fs::remove_file(&args.path).unwrap();
+        let mut conn = connection(&path).unwrap();
+        let retried = save_meeting(&mut conn, &history, &args, "Different title").unwrap();
+        assert_eq!(retried.id, entry.id);
+        assert!(!retried.inserted);
+        let page = history.search_history(None, 10, None).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, entry.id);
+        assert!(page.entries[0].saved);
+        let meetings = meeting_list(&conn, "Planning").unwrap();
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0].history_id, entry.id);
+        assert_eq!(read_wav_samples(&recording).unwrap(), audio);
+    }
+
     #[test]
     fn meeting_metadata_follows_history_and_is_searchable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.db");
-        Connection::open(&path).unwrap().execute_batch("CREATE TABLE transcription_history (id INTEGER PRIMARY KEY, timestamp INTEGER, transcription_text TEXT, saved BOOLEAN);
-          INSERT INTO transcription_history VALUES (42, 50, 'План запуска', 0);").unwrap();
-        let mut conn = connection(&path).unwrap();
-        add_meeting(&mut conn, 42, "Planning", "fixture").unwrap();
-        assert_eq!(meeting_list(&conn, "ЗАПУСКА").unwrap()[0].history_id, 42);
+        let (dir, history, args) = import_fixture();
+        let mut conn = connection(&dir.path().join("history.db")).unwrap();
+        let entry = save_meeting(&mut conn, &history, &args, &args.title).unwrap();
+        conn.execute(
+            "UPDATE transcription_history SET transcription_text = 'План запуска' WHERE id = ?1",
+            [entry.id],
+        )
+        .unwrap();
+        assert_eq!(
+            meeting_list(&conn, "ЗАПУСКА").unwrap()[0].history_id,
+            entry.id
+        );
         assert!(conn
             .query_row(
-                "SELECT saved FROM transcription_history WHERE id = 42",
-                [],
+                "SELECT saved FROM transcription_history WHERE id = ?1",
+                [entry.id],
                 |r| r.get::<_, bool>(0)
             )
             .unwrap());
-        conn.execute("DELETE FROM transcription_history WHERE id = 42", [])
-            .unwrap();
+        conn.execute(
+            "DELETE FROM transcription_history WHERE id = ?1",
+            [entry.id],
+        )
+        .unwrap();
         assert_eq!(
             conn.query_row("SELECT count(*) FROM meetings", [], |r| r.get::<_, u32>(0))
                 .unwrap(),

@@ -1401,12 +1401,8 @@ impl TranscriptionManager {
             return Ok(());
         }
         self.wait_for_model_load();
-        if self.get_current_model().as_deref() != Some(&settings.selected_model)
-            || !self.is_model_loaded()
-        {
-            self.initiate_model_load_for(&settings.selected_model, false);
-            self.wait_for_model_load();
-        }
+        self.initiate_model_load_for(&settings.selected_model, false);
+        self.wait_for_model_load();
         anyhow::ensure!(
             self.get_current_model().as_deref() == Some(&settings.selected_model)
                 && self.is_model_loaded(),
@@ -1541,6 +1537,7 @@ impl TranscriptionManager {
                     &audio,
                     &settings,
                     setup.applied_language_hint.as_deref(),
+                    None,
                 )?;
                 return Ok(RunOutcome {
                     setup,

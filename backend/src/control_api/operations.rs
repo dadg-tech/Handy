@@ -11,7 +11,7 @@ use crate::{
         transcription_jobs::TranscriptionJobManager,
     },
     settings::{
-        get_settings, write_settings, AppProfile, AppSettings, LLMPrompt, OverlayStyle,
+        get_settings, persist_settings, AppProfile, AppSettings, LLMPrompt, OverlayStyle,
         ReplacementRule, VoiceSnippet,
     },
 };
@@ -282,6 +282,18 @@ impl Control {
                     return Err(ApiError::bad("limit must be between 1 and 100"));
                 }
                 let history = app.state::<Arc<HistoryManager>>().clone();
+                if let Some(id) = args.id {
+                    if args.cursor.is_some() || args.q.is_some() {
+                        return Err(ApiError::bad("id cannot be combined with cursor or q"));
+                    }
+                    let entry = history
+                        .get_entry_by_id(id)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    return Ok(
+                        json!({"entries": entry.as_slice(), "has_more": false, "next_cursor": null}),
+                    );
+                }
                 tokio::task::spawn_blocking(move || {
                     let page = history.search_history(args.cursor, limit, args.q.as_deref())
                         .map_err(ApiError::internal)?;
@@ -749,7 +761,7 @@ impl Control {
                     .set_saved_status(args.id, args.saved)
                     .await
                     .map_err(ApiError::internal)?;
-                crate::events::publish_history_changed(app);
+                crate::events::publish_history_changed(app, args.id);
                 Ok(json!({"id": args.id, "saved": args.saved}))
             }
             DeleteHistoryEntry => {
@@ -764,7 +776,7 @@ impl Control {
                     .delete_entry(args.id)
                     .await
                     .map_err(ApiError::internal)?;
-                crate::events::publish_history_changed(app);
+                crate::events::publish_history_deleted(app, vec![args.id]);
                 Ok(json!({"ok": true, "id": args.id}))
             }
             RetryHistoryEntry => {
@@ -776,7 +788,7 @@ impl Control {
                 app.state::<Arc<TranscriptionJobManager>>()
                     .retry(args.id)
                     .map_err(|error| ApiError::bad(error.to_string()))?;
-                crate::events::publish_history_changed(app);
+                crate::events::publish_history_changed(app, args.id);
                 Ok(json!({"ok": true, "id": args.id}))
             }
             CancelHistoryRetry => {
@@ -786,7 +798,7 @@ impl Control {
                 }
                 let args: IdArgs = decode(arguments)?;
                 app.state::<Arc<TranscriptionJobManager>>().cancel(args.id);
-                crate::events::publish_history_changed(app);
+                crate::events::publish_history_changed(app, args.id);
                 Ok(json!({"ok": true, "id": args.id}))
             }
             HistoryAudioPath => {
@@ -887,18 +899,10 @@ impl Control {
                 Ok(json!({"ok": true, "cleared": cleared}))
             }
             VoiceUiState => {
-                let state =
-                    commands::voice::voice_get_state(app.clone()).map_err(ApiError::internal)?;
-                let active = state.active;
-                let mut payload = serialize(state)?;
-                if active {
-                    if let Some(convo) =
-                        app.try_state::<Arc<crate::voice::VoiceConversationManager>>()
-                    {
-                        payload["started_at_ms"] = json!(convo.session_started_at_ms());
-                    }
-                }
-                Ok(payload)
+                let cursor = arguments.get("cursor").and_then(Value::as_str);
+                serialize(
+                    commands::voice::voice_get_state(app, cursor).map_err(ApiError::internal)?,
+                )
             }
             VoiceHermesHealth => {
                 let status = commands::voice::voice_check_hermes_status(app.clone(), None).await;
@@ -1010,7 +1014,7 @@ async fn delete_model(app: &Backend, model_id: &str) -> Result<(), ApiError> {
             .map_err(ApiError::internal)?;
         let mut settings = get_settings(app);
         settings.selected_model = String::new();
-        write_settings(app, settings);
+        persist_settings(app, &settings).map_err(ApiError::internal)?;
     }
     app.state::<Arc<ModelManager>>()
         .delete_model(model_id)
@@ -1062,6 +1066,7 @@ impl ToggleArgs {
 }
 #[derive(Deserialize)]
 struct HistoryQuery {
+    id: Option<i64>,
     cursor: Option<i64>,
     limit: Option<usize>,
     q: Option<String>,
@@ -1141,20 +1146,26 @@ fn update(
     };
 
     super::history_learning::reconcile(&mut settings);
-    write_settings(app, settings.clone());
+    persist_settings(app, &settings).map_err(ApiError::internal)?;
     if operation == Operation::PatchSettings {
         if let Err(error) = apply_audio_settings(app, &previous, &settings) {
             let mut restored = get_settings(app);
             rollback_audio_settings(&mut restored, &previous, &settings);
-            write_settings(app, restored.clone());
-            if let Err(error) = apply_audio_settings(app, &settings, &restored) {
-                log::warn!("Could not restore audio settings: {error}");
-            }
-            apply_runtime_settings(app, &previous, &restored, editor_keys_in_patch);
+            let rollback = persist_settings(app, &restored);
+            let effective = if rollback.is_ok() {
+                if let Err(error) = apply_audio_settings(app, &settings, &restored) {
+                    log::warn!("Could not restore audio settings: {error}");
+                }
+                &restored
+            } else {
+                &settings
+            };
+            apply_runtime_settings(app, &previous, effective, editor_keys_in_patch);
             settings_changed(
                 app,
-                previous.selected_microphone != restored.selected_microphone,
+                previous.selected_microphone != effective.selected_microphone,
             );
+            rollback.map_err(ApiError::internal)?;
             return Err(ApiError(409, error.to_string()));
         }
         apply_runtime_settings(app, &previous, &settings, editor_keys_in_patch);
@@ -1257,7 +1268,7 @@ pub(super) fn change_learning_settings(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut settings = get_settings(app);
     change(&mut settings)?;
-    crate::settings::persist_settings(app, &settings).map_err(ApiError::internal)?;
+    persist_settings(app, &settings).map_err(ApiError::internal)?;
     settings_changed(app, false);
     serialize(settings.learned_corrections)
 }
@@ -1865,6 +1876,31 @@ mod tests {
         current.stt_http_enabled = true;
         current.stt_http_endpoint = "https://original.example/v2".into();
         assert_eq!(apply_patch(&current, patch).err().unwrap().0, 412);
+    }
+
+    #[test]
+    fn failed_http_stt_patch_preserves_current_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = AppSettings {
+            stt_http_enabled: true,
+            stt_http_endpoint: "https://original.example/v1".into(),
+            ..Default::default()
+        };
+        // A directory at the store path makes the settings write fail.
+        let app = crate::settings::backend_with_settings_path(settings.clone(), directory.path());
+        let pending = crate::settings::http_stt_changes(&app, &settings).unwrap();
+        let privacy = crate::settings::privacy_changes(&app);
+        let error = update(
+            &app,
+            Operation::PatchSettings,
+            json!({"patch": {"stt_http_enabled": false, "privacy_mode_ram_only": true}}),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, 500);
+        assert!(get_settings(&app).stt_http_enabled);
+        assert!(!pending.has_changed().unwrap());
+        assert!(!privacy.has_changed().unwrap());
     }
 
     #[test]

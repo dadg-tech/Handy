@@ -778,7 +778,7 @@ fn file_is_regular_single_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
-pub(crate) fn scan_repository_vocabulary(root: &Path) -> Vec<String> {
+pub fn scan_repository_vocabulary(root: &Path) -> Vec<String> {
     scan_project(None, root)
 }
 
@@ -1242,9 +1242,7 @@ impl RecentTurns {
         if raw.is_empty() || out.is_empty() {
             return;
         }
-        if crate::editor::glossary::matches_secret(&raw)
-            || crate::editor::glossary::matches_secret(&out)
-        {
+        if crate::glossary::matches_secret(&raw) || crate::glossary::matches_secret(&out) {
             return;
         }
         let now = Instant::now();

@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
+use tokio::sync::watch;
 
 pub const APPLE_INTELLIGENCE_PROVIDER_ID: &str = "apple_intelligence";
 pub const APPLE_INTELLIGENCE_DEFAULT_MODEL_ID: &str = "Apple Intelligence";
@@ -123,27 +124,7 @@ pub struct PostProcessProvider {
     pub is_editor_provider: bool,
 }
 
-/// True when `base_url` points at the local editor listener on loopback `:61966`.
-pub fn loopback_port_61966(base_url: &str) -> bool {
-    let trimmed = base_url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let candidate = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    };
-    let Ok(url) = reqwest::Url::parse(&candidate) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
-    loopback && url.port() == Some(61966)
-}
+pub use handy_secrets::loopback_port_61966;
 
 impl PostProcessProvider {
     /// True when this provider is the local dictation editor: the explicit
@@ -1373,6 +1354,13 @@ impl AppSettings {
         self.stt_http_enabled && !self.stt_http_endpoint.trim().is_empty()
     }
 
+    fn same_http_stt_settings(&self, other: &Self) -> bool {
+        self.stt_http_enabled == other.stt_http_enabled
+            && self.stt_http_endpoint == other.stt_http_endpoint
+            && self.stt_http_api_key == other.stt_http_api_key
+            && self.stt_http_model == other.stt_http_model
+    }
+
     /// Samples (16 kHz) of speech the language detector hears.
     pub fn language_detection_window_samples(&self) -> usize {
         let (min, max) = LANGUAGE_DETECTION_WINDOW_SECS.into_inner();
@@ -1401,28 +1389,37 @@ impl AppSettings {
     }
 }
 
-#[derive(Default)]
-struct SettingsCache(RwLock<Option<Arc<AppSettings>>>);
+struct SettingsCache {
+    settings: RwLock<Option<Arc<AppSettings>>>,
+    http_stt_changes: watch::Sender<()>,
+    privacy_changes: watch::Sender<()>,
+    local_only: bool,
+}
 
 impl SettingsCache {
+    fn new(settings: Option<AppSettings>, local_only: bool) -> Self {
+        Self {
+            settings: RwLock::new(settings.map(Arc::new)),
+            http_stt_changes: watch::channel(()).0,
+            privacy_changes: watch::channel(()).0,
+            local_only,
+        }
+    }
+
     fn get(&self, load: impl FnOnce() -> AppSettings) -> Arc<AppSettings> {
         if let Some(settings) = self
-            .0
+            .settings
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
             return Arc::clone(settings);
         }
-        let mut cached = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut cached = self
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         Arc::clone(cached.get_or_insert_with(|| Arc::new(load())))
-    }
-
-    fn write<T>(&self, persist: impl FnOnce() -> T) -> T {
-        let mut cached = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let result = persist();
-        *cached = None;
-        result
     }
 }
 
@@ -1430,7 +1427,7 @@ fn settings_cache(app: &Backend) -> &SettingsCache {
     if let Some(cache) = app.try_state::<SettingsCache>() {
         return cache;
     }
-    app.manage(SettingsCache::default());
+    app.manage(SettingsCache::new(None, false));
     app.state::<SettingsCache>()
 }
 
@@ -1438,18 +1435,40 @@ pub fn get_settings(app: &Backend) -> AppSettings {
     (*settings_cache(app).get(|| load_settings(app))).clone()
 }
 
-pub(crate) fn http_stt_still_allowed(app: &Backend, expected: &AppSettings) -> bool {
-    let current = settings_cache(app).get(|| load_settings(app));
-    current.uses_http_stt()
-        && current.stt_http_endpoint == expected.stt_http_endpoint
-        && current.stt_http_api_key == expected.stt_http_api_key
-        && current.stt_http_model == expected.stt_http_model
+pub(crate) fn privacy_changes(app: &Backend) -> watch::Receiver<()> {
+    settings_cache(app).privacy_changes.subscribe()
+}
+
+pub(crate) fn http_stt_changes(
+    app: &Backend,
+    expected: &AppSettings,
+) -> Option<watch::Receiver<()>> {
+    let cache = settings_cache(app);
+    let mut cached = cache
+        .settings
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let current = cached.get_or_insert_with(|| Arc::new(load_settings(app)));
+    (expected.uses_http_stt()
+        && current.same_http_stt_settings(expected)
+        && (!current.privacy_mode_ram_only || expected.privacy_mode_ram_only))
+        .then(|| cache.http_stt_changes.subscribe())
 }
 
 #[cfg(test)]
 pub(crate) fn backend_with_settings(settings: AppSettings) -> Backend {
     let app = Backend::new();
-    app.manage(SettingsCache(RwLock::new(Some(Arc::new(settings)))));
+    app.manage(SettingsCache::new(Some(settings), false));
+    app
+}
+
+#[cfg(test)]
+struct TestSettingsPath(std::path::PathBuf);
+
+#[cfg(test)]
+pub(crate) fn backend_with_settings_path(settings: AppSettings, path: &std::path::Path) -> Backend {
+    let app = backend_with_settings(settings);
+    app.manage(TestSettingsPath(path.to_path_buf()));
     app
 }
 
@@ -1489,6 +1508,10 @@ fn save_store(
 }
 
 fn settings_path(app: &Backend) -> anyhow::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = app.try_state::<TestSettingsPath>() {
+        return Ok(path.0.clone());
+    }
     Ok(app.path().app_data_dir()?.join(SETTINGS_STORE_PATH))
 }
 
@@ -1507,7 +1530,7 @@ pub(crate) fn initialize_local_transcription_settings(
     language: Option<&str>,
 ) -> anyhow::Result<()> {
     let settings = local_transcription_settings(load_store(&settings_path(app)?, false)?, language);
-    app.manage(SettingsCache(RwLock::new(Some(Arc::new(settings)))));
+    app.manage(SettingsCache::new(Some(settings), true));
     Ok(())
 }
 
@@ -1525,6 +1548,16 @@ fn local_transcription_settings(mut settings: AppSettings, language: Option<&str
 
 fn load_store(path: &std::path::Path, writable: bool) -> anyhow::Result<AppSettings> {
     let store = read_store(path)?;
+    let (settings, updated) = decode_store(&store);
+    if updated && writable {
+        if let Err(error) = save_store(path, store, &settings) {
+            warn!("Cannot persist settings migration: {error}");
+        }
+    }
+    Ok(settings)
+}
+
+fn decode_store(store: &Store) -> (AppSettings, bool) {
     let (mut settings, mut updated) = if let Some(value) = store.get("settings") {
         let (mut settings, mut updated) = match AppSettings::deserialize(value) {
             Ok(settings) => (settings, false),
@@ -1545,12 +1578,7 @@ fn load_store(path: &std::path::Path, writable: bool) -> anyhow::Result<AppSetti
         (get_default_settings(), true)
     };
     updated |= ensure_post_process_defaults(&mut settings);
-    if updated && writable {
-        if let Err(error) = save_store(path, store, &settings) {
-            warn!("Cannot persist settings migration: {error}");
-        }
-    }
-    Ok(settings)
+    (settings, updated)
 }
 
 /// Rebuilds settings from a store value that failed to deserialize as a whole.
@@ -1788,10 +1816,42 @@ pub fn write_settings(app: &Backend, settings: AppSettings) {
 
 pub(crate) fn persist_settings(app: &Backend, settings: &AppSettings) -> anyhow::Result<()> {
     with_disk_job_settings(|| {
-        settings_cache(app).write(|| {
-            let path = settings_path(app)?;
-            save_store(&path, read_store(&path)?, settings)
-        })
+        let cache = settings_cache(app);
+        let mut cached = cache
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.local_only {
+            let language = cached
+                .as_ref()
+                .map(|current| current.selected_language.as_str());
+            *cached = Some(Arc::new(local_transcription_settings(
+                settings.clone(),
+                language,
+            )));
+            return Ok(());
+        }
+
+        let path = settings_path(app)?;
+        let store = read_store(&path)?;
+        let decoded;
+        let previous = if let Some(previous) = cached.as_deref() {
+            previous
+        } else {
+            decoded = decode_store(&store).0;
+            &decoded
+        };
+        let privacy_changed = previous.privacy_mode_ram_only != settings.privacy_mode_ram_only;
+        let http_stt_changed = !previous.same_http_stt_settings(settings);
+        save_store(&path, store, settings)?;
+        if privacy_changed {
+            cache.privacy_changes.send_replace(());
+        }
+        if privacy_changed || http_stt_changed {
+            cache.http_stt_changes.send_replace(());
+        }
+        *cached = None;
+        Ok(())
     })
 }
 
@@ -1811,29 +1871,65 @@ fn local_only_settings_keep_saved_http_and_model_selection_untouched() {
     .to_string();
     std::fs::write(&path, &saved).unwrap();
 
-    let settings = local_transcription_settings(load_store(&path, false).unwrap(), Some("en"));
+    let app = Backend::new();
+    app.manage(TestSettingsPath(path.clone()));
+    initialize_local_transcription_settings(&app, Some("en")).unwrap();
+    let mut settings = get_settings(&app);
     assert!(!settings.uses_http_stt());
     assert!(!settings.translate_to_english);
     assert!(settings.custom_words.is_empty());
     assert_eq!(settings.selected_language, "en");
+    settings.selected_model = "temporary".into();
+    persist_settings(&app, &settings).unwrap();
+    let current = get_settings(&app);
+    assert_eq!(current.selected_model, "temporary");
+    assert_eq!(current.selected_language, "en");
+    assert!(!current.uses_http_stt());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
 }
 
 #[cfg(test)]
 #[test]
 fn settings_cache_reloads_after_write() {
-    let cache = SettingsCache::default();
+    let directory = tempfile::tempdir().unwrap();
     let mut stored = AppSettings::default();
     stored.selected_language = "en".into();
-    let before = cache.get(|| stored.clone());
+    let app =
+        backend_with_settings_path(stored.clone(), &directory.path().join(SETTINGS_STORE_PATH));
+    let cache = settings_cache(&app);
+    let before = cache.get(|| panic!("cache miss"));
     assert!(Arc::ptr_eq(&before, &cache.get(|| panic!("cache miss"))));
 
-    cache.write(|| stored.selected_language = "fr".into());
+    stored.selected_language = "fr".into();
+    persist_settings(&app, &stored).unwrap();
 
-    let after = cache.get(|| stored.clone());
+    let after = cache.get(|| load_settings(&app));
     assert_eq!(after.selected_language, "fr");
     assert_eq!(before.selected_language, "en");
     assert!(Arc::ptr_eq(&after, &cache.get(|| panic!("cache miss"))));
+}
+
+#[cfg(test)]
+#[test]
+fn privacy_changes_latch_rapid_toggles_and_ignore_unrelated_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = AppSettings::default();
+    let app = backend_with_settings_path(
+        settings.clone(),
+        &directory.path().join(SETTINGS_STORE_PATH),
+    );
+    let changes = privacy_changes(&app);
+
+    settings.stt_http_model = "other".into();
+    persist_settings(&app, &settings).unwrap();
+    assert!(!changes.has_changed().unwrap());
+
+    settings.privacy_mode_ram_only = true;
+    persist_settings(&app, &settings).unwrap();
+    settings.privacy_mode_ram_only = false;
+    persist_settings(&app, &settings).unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert!(!privacy_changes(&app).has_changed().unwrap());
 }
 
 pub fn get_bindings(app: &Backend) -> HashMap<String, ShortcutBinding> {

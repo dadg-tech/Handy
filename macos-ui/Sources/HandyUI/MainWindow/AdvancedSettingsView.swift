@@ -72,7 +72,14 @@ struct AdvancedSettingsView: View {
     @Bindable var model: MainWindowModel
     let client: ControlApiClient
     let dictationSettings: DictationSettingsState
-    @ViewState private var state = AdvancedState()
+    @Bindable var state: AdvancedState
+
+    init(model: MainWindowModel, client: ControlApiClient, dictationSettings: DictationSettingsState) {
+        self.model = model
+        self.client = client
+        self.dictationSettings = dictationSettings
+        state = model.advanced
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -89,8 +96,11 @@ struct AdvancedSettingsView: View {
 
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task {
-            await state.refresh(client: client)
+        .task(id: model.visibleSection) {
+            await model.refreshSettingsPage(.advanced) {
+                await state.refresh(client: client)
+                return state.lastError == nil
+            }
         }
     }
 

@@ -30,6 +30,9 @@ pub trait ChunkControl {
     /// decoded. Blocks while dictation is using the engine; `false` stops the
     /// transcription.
     fn proceed(&self) -> bool;
+    fn cancellation(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
     /// `done` of `total` samples are transcribed.
     fn progress(&self, done: usize, total: usize);
 }
@@ -108,10 +111,14 @@ impl TranscriptionManager {
                             chunk.samples(),
                             &settings,
                             setup.applied_language_hint.as_deref(),
+                            control.cancellation(),
                         )?;
                     }
                     // A dictation profile can temporarily replace the job's model.
                     self.ensure_selected_model(&settings)?;
+                    if !control.proceed() {
+                        return Ok(None);
+                    }
                     attempts += 1;
                     // A fresh mark per chunk: a dictation's cancel stops only
                     // the chunk it caught, which is then tried again.

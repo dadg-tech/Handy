@@ -8,20 +8,20 @@ use anyhow::{anyhow, Result};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
+use tokio::sync::watch;
 
 use crate::actions::process_transcription_output;
 use crate::audio_toolkit::{
     audio::{decode_audio_file_until, decode_watched_audio_file_until},
     read_wav_samples,
 };
-use crate::managers::history::{HistoryEntry, HistoryManager, WatchedImport};
+use crate::managers::history::{DiskJobsPaused, HistoryEntry, HistoryManager, WatchedImport};
 use crate::managers::transcription::{
     panic_payload_message, ChunkControl, Transcription, TranscriptionManager,
 };
@@ -56,7 +56,7 @@ pub struct TranscriptionJob {
 
 struct Running {
     entry_id: i64,
-    cancelled: Arc<AtomicBool>,
+    cancelled: watch::Sender<bool>,
     percent: u8,
 }
 
@@ -68,6 +68,7 @@ struct Jobs {
     /// Entry ids of files waiting to be transcribed.
     files: VecDeque<i64>,
     running: Option<Running>,
+    recover_watched_on_resume: bool,
 }
 
 impl Jobs {
@@ -90,6 +91,52 @@ impl Jobs {
         self.files.retain(|&id| id != entry_id);
         self.retries.len() + self.files.len() != before
     }
+
+    fn revoke_running(&self, entry_id: i64) -> bool {
+        if let Some(running) = self.running.as_ref().filter(|r| r.entry_id == entry_id) {
+            running.cancelled.send_replace(true);
+            return true;
+        }
+        false
+    }
+
+    fn revoke_folder(&mut self, affected: &HashSet<i64>) -> Vec<i64> {
+        if let Some(running) = self.running.as_ref() {
+            if affected.contains(&running.entry_id) {
+                running.cancelled.send_replace(true);
+            }
+        }
+        let mut cancelled = Vec::new();
+        for queue in [&mut self.retries, &mut self.files] {
+            queue.retain(|id| {
+                if affected.contains(id) {
+                    cancelled.push(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        cancelled
+    }
+
+    fn next(&mut self, private: bool) -> Option<(i64, bool)> {
+        if private {
+            return None;
+        }
+        self.retries
+            .pop_front()
+            .map(|id| (id, true))
+            .or_else(|| self.files.pop_front().map(|id| (id, false)))
+    }
+
+    fn requeue_interrupted(&mut self, entry_id: i64, retry: bool) {
+        if retry {
+            self.retries.push_front(entry_id);
+        } else {
+            self.files.push_front(entry_id);
+        }
+    }
 }
 
 pub struct TranscriptionJobManager {
@@ -104,10 +151,11 @@ impl TranscriptionJobManager {
         let history = app.state::<Arc<HistoryManager>>();
         let files = history.recover_watched_jobs().unwrap_or_else(|error| {
             warn!("Could not recover watched transcription jobs: {error}");
-            VecDeque::new()
+            Some(VecDeque::new())
         });
         let jobs = Jobs {
-            files,
+            recover_watched_on_resume: files.is_none(),
+            files: files.unwrap_or_default(),
             ..Jobs::default()
         };
         app.state::<Arc<TranscriptionManager>>()
@@ -164,19 +212,25 @@ impl TranscriptionJobManager {
                 entry_id,
                 status: TranscriptionJobStatus::Queued,
             });
-        let running = jobs.running.iter().map(|running| TranscriptionJob {
-            entry_id: running.entry_id,
-            status: TranscriptionJobStatus::Running {
-                percent: running.percent,
-            },
-        });
+        let running = jobs
+            .running
+            .iter()
+            .filter(|running| !*running.cancelled.borrow())
+            .map(|running| TranscriptionJob {
+                entry_id: running.entry_id,
+                status: TranscriptionJobStatus::Running {
+                    percent: running.percent,
+                },
+            });
         queued.chain(running).collect()
     }
 
     fn import_entry(&self, path: &Path, watched: Option<WatchedImport<'_>>) -> Result<bool> {
         let history = self.app.state::<Arc<HistoryManager>>();
+        // Stop Watching must see both the row and its queued job, or neither.
+        let mut jobs = self.lock();
         if let Some(entry) = history.queue_file_entry(path, watched)? {
-            self.queue_saved_file(entry.id);
+            self.enqueue(&mut jobs, entry.id, false);
             return Ok(true);
         }
         Ok(false)
@@ -202,20 +256,20 @@ impl TranscriptionJobManager {
     /// Queues the entry to be transcribed from its recording, unless it
     /// already is.
     fn queue(&self, entry_id: i64, retry: bool) {
-        let was_idle = {
-            let mut jobs = self.lock();
-            if jobs.has(entry_id) {
-                return;
-            }
-            let was_idle = jobs.is_idle();
-            if retry {
-                jobs.retries.push_back(entry_id);
-            } else {
-                jobs.files.push_back(entry_id);
-            }
-            self.sync_job_active(&jobs);
-            was_idle
-        };
+        self.enqueue(&mut self.lock(), entry_id, retry);
+    }
+
+    fn enqueue(&self, jobs: &mut Jobs, entry_id: i64, retry: bool) {
+        if jobs.has(entry_id) {
+            return;
+        }
+        let was_idle = jobs.is_idle();
+        if retry {
+            jobs.retries.push_back(entry_id);
+        } else {
+            jobs.files.push_back(entry_id);
+        }
+        self.sync_job_active(jobs);
         self.emit(entry_id, TranscriptionJobStatus::Queued);
         if was_idle {
             crate::tray::update_tray_menu(&self.app);
@@ -229,12 +283,13 @@ impl TranscriptionJobManager {
         let (was_queued, idle) = {
             let mut jobs = self.lock();
             let was_queued = jobs.unqueue(entry_id);
-            if was_queued {
-                self.persist_outcome(entry_id, &TranscriptionJobStatus::Cancelled, false);
-            }
-            if let Some(running) = jobs.running.as_ref().filter(|r| r.entry_id == entry_id) {
-                running.cancelled.store(true, Ordering::Release);
-                self.persist_outcome(entry_id, &TranscriptionJobStatus::Cancelled, true);
+            let was_running = jobs.revoke_running(entry_id);
+            if was_queued || was_running || jobs.recover_watched_on_resume {
+                let result =
+                    self.persist_outcome(entry_id, &TranscriptionJobStatus::Cancelled, !was_queued);
+                if let Err(error) = result {
+                    warn!("Could not save cancellation for entry {entry_id}: {error}");
+                }
             }
             self.sync_job_active(&jobs);
             (was_queued, jobs.is_idle())
@@ -242,21 +297,29 @@ impl TranscriptionJobManager {
         // A running job reports its own end from the job loop; a queued one
         // never reaches it, so it is reported here.
         if was_queued {
-            if idle && !crate::tray::dictation_in_progress(&self.app) {
-                self.app
-                    .state::<Arc<TranscriptionManager>>()
-                    .maybe_unload_immediately("background transcription");
-            }
-            crate::tray::update_tray_menu(&self.app);
+            self.refresh_after_cancel(idle);
             self.emit(entry_id, TranscriptionJobStatus::Cancelled);
         }
     }
 
-    /// Keeps the model held for as long as any job is queued or running.
+    fn refresh_after_cancel(&self, idle: bool) {
+        if idle && !crate::tray::dictation_in_progress(&self.app) {
+            self.app
+                .state::<Arc<TranscriptionManager>>()
+                .maybe_unload_immediately("background transcription");
+        }
+        crate::tray::update_tray_menu(&self.app);
+    }
+
+    /// Keeps the model held while jobs can use it.
     fn sync_job_active(&self, jobs: &Jobs) {
         self.app
             .state::<Arc<TranscriptionManager>>()
-            .set_job_active(!jobs.is_idle());
+            .set_job_active(jobs.running.is_some() || (!jobs.is_idle() && !self.is_private()));
+    }
+
+    fn is_private(&self) -> bool {
+        crate::settings::get_settings(&self.app).privacy_mode_ram_only
     }
 
     fn emit(&self, entry_id: i64, status: TranscriptionJobStatus) {
@@ -273,63 +336,46 @@ impl TranscriptionJobManager {
         entry_id: i64,
         status: &TranscriptionJobStatus,
         only_recoverable_watch: bool,
-    ) {
-        let history = self.app.state::<Arc<HistoryManager>>();
-        if history.ensure_disk_jobs_allowed().is_ok() {
-            if let Err(error) = history.record_job_outcome(entry_id, status, only_recoverable_watch)
-            {
-                warn!("Could not save job outcome for entry {entry_id}: {error}");
-            }
-        }
+    ) -> Result<()> {
+        self.app.state::<Arc<HistoryManager>>().record_job_outcome(
+            entry_id,
+            status,
+            only_recoverable_watch,
+        )
     }
 
     fn run_jobs(&self) {
         loop {
-            let (entry_id, cancelled) = {
-                let mut jobs = self.lock();
-                let entry_id = loop {
-                    if let Some(entry_id) =
-                        jobs.retries.pop_front().or_else(|| jobs.files.pop_front())
-                    {
-                        break entry_id;
-                    }
-                    jobs = self
-                        .wake
-                        .wait(jobs)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                };
-                let cancelled = Arc::new(AtomicBool::new(false));
-                jobs.running = Some(Running {
-                    entry_id,
-                    cancelled: Arc::clone(&cancelled),
-                    percent: 0,
-                });
-                (entry_id, cancelled)
-            };
+            let (control, retry) = self.wait_for_job();
+            let entry_id = control.entry_id;
             self.emit(entry_id, TranscriptionJobStatus::Running { percent: 0 });
 
             // A panic fails only this job; the rest of the loop still has to
             // run, or the model would stay held and the queue stuck.
-            let result = catch_unwind(AssertUnwindSafe(|| self.run_job(entry_id, &cancelled)))
+            let result = catch_unwind(AssertUnwindSafe(|| self.run_job(&control)))
                 .unwrap_or_else(|payload| Err(crashed(payload.as_ref())));
 
-            let (status, idle) = {
+            let (status, inactive) = {
                 let mut jobs = self.lock();
-                let status = match &result {
-                    Err(error) if !cancelled.load(Ordering::Acquire) => {
-                        TranscriptionJobStatus::Failed {
-                            error: error.to_string(),
+                let mut status = control.outcome(&result);
+                if matches!(
+                    status,
+                    TranscriptionJobStatus::Failed { .. } | TranscriptionJobStatus::Cancelled
+                ) {
+                    if let Err(error) = self.persist_outcome(entry_id, &status, false) {
+                        if error.is::<DiskJobsPaused>() {
+                            status = TranscriptionJobStatus::Queued;
+                        } else {
+                            warn!("Could not save job outcome for entry {entry_id}: {error}");
                         }
                     }
-                    Ok(JobEnd::Finished { .. }) => TranscriptionJobStatus::Finished,
-                    _ => TranscriptionJobStatus::Cancelled,
-                };
-                if status != TranscriptionJobStatus::Finished {
-                    self.persist_outcome(entry_id, &status, false);
+                }
+                if status == TranscriptionJobStatus::Queued {
+                    jobs.requeue_interrupted(entry_id, retry);
                 }
                 jobs.running = None;
                 self.sync_job_active(&jobs);
-                (status, jobs.is_idle())
+                (status, jobs.is_idle() || self.is_private())
             };
             match (&status, result) {
                 (TranscriptionJobStatus::Failed { error }, _) => {
@@ -358,7 +404,7 @@ impl TranscriptionJobManager {
                 _ => {}
             }
             let tm = self.app.state::<Arc<TranscriptionManager>>();
-            if idle {
+            if inactive {
                 // A dictation under way unloads the model itself when it ends.
                 if !crate::tray::dictation_in_progress(&self.app) {
                     tm.maybe_unload_immediately("background transcription");
@@ -369,19 +415,69 @@ impl TranscriptionJobManager {
         }
     }
 
-    fn run_job(&self, entry_id: i64, cancelled: &AtomicBool) -> Result<JobEnd> {
+    fn wait_for_job(&self) -> (Control<'_>, bool) {
+        let mut jobs = self.lock();
+        loop {
+            let privacy = crate::settings::privacy_changes(&self.app);
+            let private = self.is_private();
+            if !private && jobs.recover_watched_on_resume {
+                let history = self.app.state::<Arc<HistoryManager>>();
+                match history.recover_watched_jobs() {
+                    Ok(Some(files)) => {
+                        jobs.recover_watched_on_resume = false;
+                        for id in files {
+                            if !jobs.has(id) {
+                                jobs.files.push_back(id);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        jobs.recover_watched_on_resume = false;
+                        warn!("Could not recover watched transcription jobs: {error}");
+                    }
+                }
+            }
+            if let Some((entry_id, retry)) = jobs.next(private) {
+                let (cancelled, receiver) = watch::channel(false);
+                jobs.running = Some(Running {
+                    entry_id,
+                    cancelled,
+                    percent: 0,
+                });
+                self.sync_job_active(&jobs);
+                let control = Control {
+                    manager: self,
+                    entry_id,
+                    cancelled: receiver,
+                    privacy,
+                    percent: Cell::new(0),
+                };
+                return (control, retry);
+            }
+            jobs = if jobs.is_idle() && !jobs.recover_watched_on_resume {
+                self.wake
+                    .wait(jobs)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            } else {
+                // Settings changes do not signal this queue. Poll only when
+                // there is paused or deferred work to resume.
+                self.wake
+                    .wait_timeout(jobs, DICTATION_POLL)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0
+            };
+        }
+    }
+
+    fn run_job(&self, control: &Control<'_>) -> Result<JobEnd> {
+        let entry_id = control.entry_id;
         let hm = Arc::clone(&self.app.state::<Arc<HistoryManager>>());
         hm.ensure_disk_jobs_allowed()?;
         let tm = Arc::clone(&self.app.state::<Arc<TranscriptionManager>>());
         let entry = crate::runtime::block_on(hm.get_entry_by_id(entry_id))?
             .ok_or_else(|| anyhow!("History entry {} not found", entry_id))?;
         hm.ensure_job_watch_enabled(entry_id)?;
-        let control = Control {
-            manager: self,
-            entry_id: entry.id,
-            cancelled,
-            percent: Cell::new(0),
-        };
         if !control.proceed() {
             return Ok(JobEnd::Cancelled);
         }
@@ -389,7 +485,7 @@ impl TranscriptionJobManager {
             let source = hm.import_source(entry.id)?;
             let Some(samples) =
                 decode_import(&source.path, source.watch_revision.as_deref(), || {
-                    !cancelled.load(Ordering::Acquire) && hm.ensure_disk_jobs_allowed().is_ok()
+                    control.allowed()
                 })?
             else {
                 return Ok(JobEnd::Cancelled);
@@ -414,7 +510,7 @@ impl TranscriptionJobManager {
             matched_whole_snippet,
             timed_segments,
             ..
-        }) = tm.transcribe_in_chunks(samples, &control)?
+        }) = tm.transcribe_in_chunks(samples, control)?
         else {
             return Ok(JobEnd::Cancelled);
         };
@@ -433,7 +529,7 @@ impl TranscriptionJobManager {
         ));
         // Serialize cancel with the final result commit.
         let _jobs = self.lock();
-        if cancelled.load(Ordering::Acquire) {
+        if !control.allowed() {
             return Ok(JobEnd::Cancelled);
         }
         let post_process_failed = processed.post_process_failed;
@@ -493,18 +589,45 @@ fn crashed(payload: &(dyn std::any::Any + Send)) -> anyhow::Error {
 struct Control<'a> {
     manager: &'a TranscriptionJobManager,
     entry_id: i64,
-    cancelled: &'a AtomicBool,
+    cancelled: watch::Receiver<bool>,
+    privacy: watch::Receiver<()>,
     /// The last percent reported; the job starts at 0.
     percent: Cell<u8>,
+}
+
+impl Control<'_> {
+    fn allowed(&self) -> bool {
+        !self.paused() && !*self.cancelled.borrow()
+    }
+
+    fn paused(&self) -> bool {
+        self.manager.is_private() || self.privacy.has_changed().unwrap_or(true)
+    }
+
+    fn outcome(&self, result: &Result<JobEnd>) -> TranscriptionJobStatus {
+        match result {
+            Ok(JobEnd::Finished { .. }) => TranscriptionJobStatus::Finished,
+            _ if *self.cancelled.borrow() => TranscriptionJobStatus::Cancelled,
+            _ if self.paused()
+                || result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<DiskJobsPaused>()) =>
+            {
+                TranscriptionJobStatus::Queued
+            }
+            Err(error) => TranscriptionJobStatus::Failed {
+                error: error.to_string(),
+            },
+            _ => TranscriptionJobStatus::Cancelled,
+        }
+    }
 }
 
 impl ChunkControl for Control<'_> {
     fn proceed(&self) -> bool {
         // Dictation goes first: wait out a recording and its transcription.
         loop {
-            if self.cancelled.load(Ordering::Acquire)
-                || crate::settings::get_settings(&self.manager.app).privacy_mode_ram_only
-            {
+            if !self.allowed() {
                 return false;
             }
             if !crate::tray::dictation_in_progress(&self.manager.app) {
@@ -514,9 +637,13 @@ impl ChunkControl for Control<'_> {
         }
     }
 
+    fn cancellation(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.cancelled.clone())
+    }
+
     fn progress(&self, done: usize, total: usize) {
         // The chunk a cancel caught still finishes; don't report it as running.
-        if self.cancelled.load(Ordering::Acquire) {
+        if !self.allowed() {
             return;
         }
         let percent = (done * 100 / total.max(1)).min(100) as u8;
@@ -528,5 +655,104 @@ impl ChunkControl for Control<'_> {
         }
         self.manager
             .emit(self.entry_id, TranscriptionJobStatus::Running { percent });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{backend_with_settings_path, persist_settings, AppSettings};
+
+    #[test]
+    fn stop_watching_revokes_active_dispatch_and_removes_only_its_jobs() {
+        let (sender, cancelled) = watch::channel(false);
+        let app = crate::settings::backend_with_settings(AppSettings::default());
+        app.manage(crate::tray::TrayState::new());
+        let manager = TranscriptionJobManager {
+            app,
+            jobs: Mutex::new(Jobs {
+                retries: VecDeque::from([2, 3]),
+                files: VecDeque::from([4, 5]),
+                running: Some(Running {
+                    entry_id: 1,
+                    cancelled: sender,
+                    percent: 0,
+                }),
+                ..Jobs::default()
+            }),
+            wake: Condvar::new(),
+        };
+        let control = Control {
+            manager: &manager,
+            entry_id: 1,
+            cancelled,
+            privacy: crate::settings::privacy_changes(&manager.app),
+            percent: Cell::new(0),
+        };
+        let dispatch = control.cancellation().unwrap();
+        assert!(control.proceed());
+        assert!(!*dispatch.borrow());
+
+        assert_eq!(
+            manager.lock().revoke_folder(&HashSet::from([1, 2, 4])),
+            [2, 4]
+        );
+
+        assert!(!control.proceed());
+        assert!(dispatch.has_changed().unwrap());
+        assert!(*dispatch.borrow());
+        assert_eq!(
+            manager
+                .active_jobs()
+                .iter()
+                .map(|job| job.entry_id)
+                .collect::<Vec<_>>(),
+            [3, 5]
+        );
+    }
+
+    #[test]
+    fn ram_only_pauses_an_attempt_and_preserves_queue_priority_on_resume() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut settings = AppSettings::default();
+        let app =
+            backend_with_settings_path(settings.clone(), &temporary.path().join("settings.json"));
+        app.manage(crate::tray::TrayState::new());
+        let manager = TranscriptionJobManager {
+            app,
+            jobs: Mutex::new(Jobs {
+                retries: VecDeque::from([1, 2]),
+                files: VecDeque::from([3]),
+                ..Jobs::default()
+            }),
+            wake: Condvar::new(),
+        };
+        let (sender, cancelled) = watch::channel(false);
+        let control = Control {
+            manager: &manager,
+            entry_id: 1,
+            cancelled,
+            privacy: crate::settings::privacy_changes(&manager.app),
+            percent: Cell::new(0),
+        };
+        assert!(control.proceed());
+        let interrupted = manager.lock().next(false).unwrap();
+        settings.privacy_mode_ram_only = true;
+        persist_settings(&manager.app, &settings).unwrap();
+        let mut jobs = manager.lock();
+        assert_eq!(jobs.next(manager.is_private()), None);
+
+        settings.privacy_mode_ram_only = false;
+        persist_settings(&manager.app, &settings).unwrap();
+        assert!(!control.proceed());
+        assert!(!*sender.borrow());
+        assert_eq!(
+            control.outcome(&Err(anyhow!("Pending HTTP request was revoked"))),
+            TranscriptionJobStatus::Queued
+        );
+        jobs.requeue_interrupted(interrupted.0, interrupted.1);
+        assert_eq!(jobs.next(manager.is_private()), Some((1, true)));
+        assert_eq!(jobs.next(manager.is_private()), Some((2, true)));
+        assert_eq!(jobs.next(manager.is_private()), Some((3, false)));
     }
 }

@@ -103,6 +103,19 @@ pub struct HistoryEntry {
     pub job_outcome: Option<TranscriptionJobStatus>,
 }
 
+#[derive(Debug)]
+pub(super) struct DiskJobsPaused;
+
+impl std::fmt::Display for DiskJobsPaused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "File transcription and disk retries are disabled while RAM-only privacy mode is active",
+        )
+    }
+}
+
+impl std::error::Error for DiskJobsPaused {}
+
 pub struct HistoryManager {
     app_handle: EngineContext,
     recordings_dir: PathBuf,
@@ -405,11 +418,16 @@ impl HistoryManager {
         };
         if let Some(limit) = ram_limit {
             entry.title = self.format_timestamp_title(entry.timestamp);
-            let saved = self
-                .ram
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(entry, limit);
+            let mut ram = self.ram.lock().unwrap_or_else(PoisonError::into_inner);
+            let expired = ram
+                .entries
+                .iter()
+                .skip(limit.saturating_sub(1))
+                .map(|entry| entry.id)
+                .collect();
+            let saved = ram.insert(entry, limit);
+            drop(ram);
+            crate::events::publish_history_deleted(&self.app_handle, expired);
             if let Some(entry) = saved {
                 self.announce_added(entry);
             }
@@ -430,9 +448,7 @@ impl HistoryManager {
 
     pub(crate) fn ensure_disk_jobs_allowed(&self) -> Result<()> {
         if crate::settings::get_settings(&self.app_handle).privacy_mode_ram_only {
-            return Err(anyhow!(
-                "File transcription and disk retries are disabled while RAM-only privacy mode is active"
-            ));
+            return Err(DiskJobsPaused.into());
         }
         Ok(())
     }
@@ -446,16 +462,40 @@ impl HistoryManager {
     ) -> Result<HistoryEntry> {
         crate::settings::with_disk_job_settings(|| {
             self.ensure_disk_jobs_allowed()?;
-            let conn = self.get_connection()?;
-            let recording = self.get_audio_file_path(&file_name);
-            Self::write_file_audio(&recording, samples)?;
+            let entry = self.save_file_entry_with(
+                &mut self.get_connection()?,
+                file_name,
+                source_name,
+                samples,
+                false,
+                |_, _| Ok(()),
+            )?;
+            self.announce_added(entry.clone());
+            Ok(entry)
+        })
+    }
+
+    /// Save the recording and commit its History row and metadata under the disk job settings lock.
+    pub(crate) fn save_file_entry_with(
+        &self,
+        conn: &mut Connection,
+        file_name: String,
+        source_name: String,
+        samples: &[f32],
+        saved: bool,
+        insert_metadata: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<()>,
+    ) -> Result<HistoryEntry> {
+        let recording = self.get_audio_file_path(&file_name);
+        Self::write_file_audio(&recording, samples)?;
+        let entry = (|| {
+            let tx = conn.transaction()?;
             let entry = self.insert_entry(
-                &conn,
+                &tx,
                 HistoryEntry {
                     id: 0,
                     file_name,
                     timestamp: Utc::now().timestamp(),
-                    saved: false,
+                    saved,
                     title: String::new(),
                     transcription_text: String::new(),
                     post_processed_text: None,
@@ -470,18 +510,31 @@ impl HistoryManager {
                 },
                 None,
                 None,
-            );
-            match entry {
-                Ok(entry) => {
-                    self.announce_added(entry.clone());
-                    Ok(entry)
-                }
-                Err(error) => {
-                    remove_failed_import(&recording);
-                    Err(error)
-                }
-            }
-        })
+            )?;
+            insert_metadata(&tx, entry.id)?;
+            tx.commit()?;
+            Ok(entry)
+        })();
+        if entry.is_err() {
+            remove_failed_import(&recording);
+        }
+        entry
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_file_save_test(path: &Path) -> Self {
+        let history = Self {
+            app_handle: crate::settings::backend_with_settings(crate::settings::AppSettings {
+                privacy_mode_ram_only: false,
+                ..Default::default()
+            }),
+            recordings_dir: path.join("recordings"),
+            db_path: path.join("history.db"),
+            ram: Mutex::default(),
+        };
+        fs::create_dir_all(&history.recordings_dir).unwrap();
+        history.init_database().unwrap();
+        history
     }
 
     pub(super) fn queue_file_entry(
@@ -581,12 +634,12 @@ impl HistoryManager {
         )?)
     }
 
-    pub(super) fn recover_watched_jobs(&self) -> Result<VecDeque<i64>> {
+    pub(super) fn recover_watched_jobs(&self) -> Result<Option<VecDeque<i64>>> {
         crate::settings::with_disk_job_settings(|| {
             if self.ensure_disk_jobs_allowed().is_err() {
-                return Ok(VecDeque::new());
+                return Ok(None);
             }
-            Self::unfinished_watched_jobs(&self.get_connection()?)
+            Self::unfinished_watched_jobs(&self.get_connection()?).map(Some)
         })
     }
 
@@ -637,7 +690,7 @@ impl HistoryManager {
                 }
             }
         })?;
-        crate::events::publish_history_changed(&self.app_handle);
+        crate::events::publish_history_changed(&self.app_handle, entry.id);
         Ok(())
     }
 
@@ -659,15 +712,21 @@ impl HistoryManager {
         only_recoverable_watch: bool,
     ) -> Result<()> {
         crate::settings::with_disk_job_settings(|| -> Result<()> {
-            self.ensure_disk_jobs_allowed()?;
+            // Explicit cancellation must survive a restart, even in RAM-only
+            // mode. This updates existing job metadata without storing output.
+            if *status != TranscriptionJobStatus::Cancelled {
+                self.ensure_disk_jobs_allowed()?;
+            }
             self.get_connection()?.execute(
                 "UPDATE transcription_history SET job_outcome = ?1
-                 WHERE id = ?2 AND (NOT ?3 OR (watch_folder IS NOT NULL AND job_outcome IS NULL))",
+                 WHERE id = ?2 AND (NOT ?3 OR (
+                    watch_folder IS NOT NULL AND job_outcome IS NULL AND transcription_text = ''
+                 ))",
                 params![serde_json::to_string(status)?, id, only_recoverable_watch],
             )?;
             Ok(())
         })?;
-        crate::events::publish_history_changed(&self.app_handle);
+        crate::events::publish_history_changed(&self.app_handle, id);
         Ok(())
     }
 
@@ -696,21 +755,44 @@ impl HistoryManager {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(super) fn set_watched_folder(&self, folder: &Path, watching: bool) -> Result<()> {
+    pub(super) fn set_watched_folder(&self, folder: &Path, watching: bool) -> Result<Vec<i64>> {
+        let folder = folder
+            .to_str()
+            .ok_or_else(|| anyhow!("Invalid folder path"))?;
         crate::settings::with_disk_job_settings(|| {
-            self.ensure_disk_jobs_allowed()?;
-            let query = if watching {
-                "INSERT OR IGNORE INTO history_watched_folders (path) VALUES (?1)"
-            } else {
-                "DELETE FROM history_watched_folders WHERE path = ?1"
+            if watching {
+                self.ensure_disk_jobs_allowed()?;
+                self.get_connection()?.execute(
+                    "INSERT OR IGNORE INTO history_watched_folders (path) VALUES (?1)",
+                    [folder],
+                )?;
+                return Ok(Vec::new());
+            }
+
+            // Revocation and the outcomes for jobs eligible for recovery
+            // must commit together before a folder can be added again.
+            let mut conn = self.get_connection()?;
+            let tx = conn.transaction()?;
+            let ids = {
+                let mut statement =
+                    tx.prepare("SELECT id FROM transcription_history WHERE watch_folder = ?1")?;
+                let rows = statement.query_map([folder], |row| row.get(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            self.get_connection()?.execute(
-                query,
-                [folder
-                    .to_str()
-                    .ok_or_else(|| anyhow!("Invalid folder path"))?],
+            tx.execute(
+                "DELETE FROM history_watched_folders WHERE path = ?1",
+                [folder],
             )?;
-            Ok(())
+            tx.execute(
+                "UPDATE transcription_history SET job_outcome = ?1
+                 WHERE watch_folder = ?2 AND job_outcome IS NULL AND transcription_text = ''",
+                params![
+                    serde_json::to_string(&TranscriptionJobStatus::Cancelled)?,
+                    folder
+                ],
+            )?;
+            tx.commit()?;
+            Ok(ids)
         })
     }
 
@@ -763,13 +845,14 @@ impl HistoryManager {
     }
 
     fn announce_added(&self, entry: HistoryEntry) {
+        let id = entry.id;
         if let Err(error) = self
             .app_handle
             .emit("history-update", HistoryUpdatePayload::Added { entry })
         {
             error!("Failed to emit history-updated event: {error}");
         }
-        crate::events::publish_history_changed(&self.app_handle);
+        crate::events::publish_history_changed(&self.app_handle, id);
     }
 
     /// Update an existing history entry with new transcription results (used by retry).
@@ -835,7 +918,7 @@ impl HistoryManager {
         ) {
             error!("Failed to emit history-updated event: {}", e);
         }
-        crate::events::publish_history_changed(&self.app_handle);
+        crate::events::publish_history_changed(&self.app_handle, id);
 
         Ok(entry)
     }
@@ -865,7 +948,8 @@ impl HistoryManager {
     }
 
     fn cleanup_with_conn(&self, conn: &mut Connection, cutoff: RetentionCutoff) -> Result<()> {
-        let files = Self::delete_expired_entries(conn, cutoff)?;
+        let (deleted, files) = Self::delete_expired_entries(conn, cutoff)?;
+        crate::events::publish_history_deleted(&self.app_handle, deleted);
         for file_name in files {
             match fs::remove_file(self.recordings_dir.join(&file_name)) {
                 Ok(()) => debug!("Deleted old WAV file: {}", file_name),
@@ -879,7 +963,7 @@ impl HistoryManager {
     fn delete_expired_entries(
         conn: &mut Connection,
         cutoff: RetentionCutoff,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<i64>, Vec<String>)> {
         let (sql, value) = match cutoff {
             RetentionCutoff::Count(limit) => (
                 "DELETE FROM transcription_history
@@ -889,22 +973,22 @@ impl HistoryManager {
                      ORDER BY timestamp DESC, id DESC
                      LIMIT -1 OFFSET ?1
                  )
-                 RETURNING file_name",
+                 RETURNING id, file_name",
                 i64::try_from(limit).unwrap_or(i64::MAX),
             ),
             RetentionCutoff::Timestamp(timestamp) => (
                 "DELETE FROM transcription_history
                  WHERE saved = 0 AND source_name IS NULL AND timestamp < ?1
-                 RETURNING file_name",
+                 RETURNING id, file_name",
                 timestamp,
             ),
         };
 
         let tx = conn.transaction()?;
-        let files = {
+        let (deleted, files) = {
             let mut delete = tx.prepare(sql)?;
             let candidates = delete
-                .query_map([value], |row| row.get::<_, String>(0))?
+                .query_map([value], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             // Older recordings could share a filename. Preserve any WAV that
@@ -912,15 +996,17 @@ impl HistoryManager {
             let mut referenced =
                 tx.prepare("SELECT 1 FROM transcription_history WHERE file_name = ?1 LIMIT 1")?;
             let mut files = Vec::new();
-            for file_name in candidates {
+            let mut deleted = Vec::with_capacity(candidates.len());
+            for (id, file_name) in candidates {
+                deleted.push(id);
                 if !referenced.exists([&file_name])? {
                     files.push(file_name);
                 }
             }
-            files
+            (deleted, files)
         };
         tx.commit()?;
-        Ok(files)
+        Ok((deleted, files))
     }
 
     pub async fn get_history_entries(
@@ -1406,10 +1492,13 @@ mod tests {
 
     fn history_for_recovery(path: &Path, privacy_mode_ram_only: bool) -> HistoryManager {
         let history = HistoryManager {
-            app_handle: crate::settings::backend_with_settings(crate::settings::AppSettings {
-                privacy_mode_ram_only,
-                ..crate::settings::AppSettings::default()
-            }),
+            app_handle: crate::settings::backend_with_settings_path(
+                crate::settings::AppSettings {
+                    privacy_mode_ram_only,
+                    ..crate::settings::AppSettings::default()
+                },
+                &path.join("settings.json"),
+            ),
             recordings_dir: path.join("recordings"),
             db_path: path.join("history.db"),
             ram: Mutex::default(),
@@ -1471,7 +1560,7 @@ mod tests {
         drop(history);
 
         let restarted = history_for_recovery(temp.path(), false);
-        let expected = VecDeque::from([queued.id, interrupted.id]);
+        let expected = Some(VecDeque::from([queued.id, interrupted.id]));
         assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
         assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
         assert_eq!(
@@ -1486,8 +1575,68 @@ mod tests {
             .get_audio_file_path(&interrupted.file_name)
             .is_file());
         let private = history_for_recovery(temp.path(), true);
-        assert!(private.recover_watched_jobs().unwrap().is_empty());
-        assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
+        assert!(private.recover_watched_jobs().unwrap().is_none());
+        let mut settings = crate::settings::get_settings(&private.app_handle);
+        settings.privacy_mode_ram_only = false;
+        crate::settings::persist_settings(&private.app_handle, &settings).unwrap();
+        assert_eq!(private.recover_watched_jobs().unwrap(), expected);
+    }
+
+    #[test]
+    fn watched_recovery_excludes_jobs_cancelled_in_private_mode_or_by_stopping_a_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = history_for_recovery(temp.path(), false);
+        let stopped_folder = temp.path().join("stopped");
+        let enabled_folder = temp.path().join("enabled");
+        let queue = |folder: &Path, name: &str| {
+            history.set_watched_folder(folder, true).unwrap();
+            history
+                .queue_file_entry(
+                    &folder.join(name),
+                    Some(WatchedImport {
+                        folder,
+                        fingerprint: name,
+                        revision: "original revision",
+                    }),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let stopped = queue(&stopped_folder, "stop.wav");
+        let cancelled = queue(&enabled_folder, "cancel.wav");
+        let resumable = queue(&enabled_folder, "resume.wav");
+        drop(history);
+
+        let private = history_for_recovery(temp.path(), true);
+        private
+            .record_job_outcome(cancelled.id, &TranscriptionJobStatus::Cancelled, true)
+            .unwrap();
+        assert_eq!(
+            private.set_watched_folder(&stopped_folder, false).unwrap(),
+            [stopped.id]
+        );
+        assert!(private
+            .update_transcription(resumable.id, "private text".into(), None, None, None, None)
+            .is_err());
+        drop(private);
+
+        let restarted = history_for_recovery(temp.path(), false);
+        restarted.set_watched_folder(&stopped_folder, true).unwrap();
+        assert_eq!(
+            restarted.recover_watched_jobs().unwrap(),
+            Some(VecDeque::from([resumable.id]))
+        );
+        for id in [stopped.id, cancelled.id, resumable.id] {
+            let entry = crate::runtime::block_on(restarted.get_entry_by_id(id))
+                .unwrap()
+                .unwrap();
+            assert!(entry.transcription_text.is_empty());
+            assert!(entry.audio_pending);
+            assert_eq!(
+                entry.job_outcome,
+                (id != resumable.id).then_some(TranscriptionJobStatus::Cancelled)
+            );
+        }
     }
 
     #[test]
@@ -1506,7 +1655,10 @@ mod tests {
         drop(history);
 
         let restarted = history_for_recovery(temp.path(), false);
-        assert!(restarted.recover_watched_jobs().unwrap().is_empty());
+        assert_eq!(
+            restarted.recover_watched_jobs().unwrap(),
+            Some(VecDeque::new())
+        );
         assert!(restarted.import_source(legacy.id).is_err());
         let manual = restarted.queue_file_entry(&source, None).unwrap().unwrap();
         assert_eq!(restarted.import_source(manual.id).unwrap().path, source);
@@ -1527,12 +1679,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut files =
+        let (_, mut files) =
             HistoryManager::delete_expired_entries(&mut conn, RetentionCutoff::Count(1)).unwrap();
         files.sort();
         assert_eq!(files, ["delayed.wav", "previous.wav"]);
 
-        let files =
+        let (_, files) =
             HistoryManager::delete_expired_entries(&mut conn, RetentionCutoff::Count(0)).unwrap();
         assert_eq!(files, ["latest.wav"]);
         let remaining: i64 = conn
@@ -1558,9 +1710,11 @@ mod tests {
         )
         .unwrap();
 
-        let files =
+        let (mut deleted, files) =
             HistoryManager::delete_expired_entries(&mut conn, RetentionCutoff::Timestamp(10))
                 .unwrap();
+        deleted.sort();
+        assert_eq!(deleted, [1, 3]);
         assert_eq!(files, ["expired.wav"]);
 
         let remaining_ids = conn

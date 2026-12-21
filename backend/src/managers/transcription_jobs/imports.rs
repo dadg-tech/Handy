@@ -59,7 +59,7 @@ impl TranscriptionJobManager {
             }
         }
         if batch.queued > 0 {
-            crate::events::publish_history_changed(&self.app);
+            crate::events::publish_history_invalidated(&self.app);
         }
         Ok(batch)
     }
@@ -108,7 +108,20 @@ impl TranscriptionJobManager {
             path
         };
         let history = self.app.state::<Arc<HistoryManager>>();
-        history.set_watched_folder(&folder, watching)?;
+        let idle = {
+            let mut jobs = self.lock();
+            let affected = history.set_watched_folder(&folder, watching)?;
+            let cancelled = jobs.revoke_folder(&affected.into_iter().collect());
+            for id in cancelled {
+                self.emit(id, super::TranscriptionJobStatus::Cancelled);
+            }
+            self.sync_job_active(&jobs);
+            jobs.is_idle()
+        };
+        if !watching {
+            crate::events::publish_history_invalidated(&self.app);
+            self.refresh_after_cancel(idle);
+        }
         history.watched_folders()
     }
 
@@ -177,7 +190,7 @@ impl StableFiles {
         self.handled.retain(|revision| current.contains(revision));
         self.previous = current;
         if queued {
-            crate::events::publish_history_changed(&manager.app);
+            crate::events::publish_history_invalidated(&manager.app);
         }
     }
 }
