@@ -31,6 +31,13 @@ struct MainWindowView: View {
             }
             .interactiveDismissDisabled()
         }
+        .sheet(isPresented: $model.showMeetings) {
+            MeetingsView(model: model.meetings, client: client) { sourceName in
+                model.historyQuery = sourceName
+                model.selectedSection = .history
+                Task { await model.refreshHistory(client: client) }
+            }
+        }
         .background {
             Button(t("Debug")) {
                 Task {
@@ -78,6 +85,18 @@ struct MainWindowView: View {
                                 .accessibilityAddTraits(.isHeader)
                             ForEach(group.sections(debugMode: model.debugMode)) { section in
                                 sidebarButton(section)
+                            }
+                            if group == .workspace {
+                                Button { model.showMeetings = true } label: {
+                                    Label(t("Meetings"), systemImage: "waveform.badge.mic")
+                                        .font(.system(size: 12))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 9)
+                                        .frame(height: 29)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!model.connected)
                             }
                         }
                     }

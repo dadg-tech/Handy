@@ -182,6 +182,8 @@ struct HistoryView: View {
     private var watchEditor: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(t("Watched Folders")).font(.headline)
+            Text(t("With HTTP transcription enabled, Handy uploads meeting audio and imported files, including watched folders."))
+                .font(.caption)
             Text(t("Handy imports audio from these folders and their subfolders while it runs."))
                 .font(.callout)
                 .foregroundStyle(.secondary)

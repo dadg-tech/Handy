@@ -173,6 +173,7 @@ struct DictationSettingsView: View {
             if value.enabled, let destination = value.destination?.string {
                 VStack(alignment: .leading, spacing: 4) {
                     note("Handy will upload recorded audio for batch transcription to this destination.")
+                    note("With HTTP transcription enabled, Handy uploads meeting audio and imported files, including watched folders.")
                     Text(verbatim: destination)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)

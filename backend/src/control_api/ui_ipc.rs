@@ -4,6 +4,8 @@
 //! UI endpoints never share the public Control API token, port, or MCP
 //! surface. The listener stays up even if `control_api_enabled` is false.
 
+mod meetings;
+
 use super::{
     http::{ApiError, Request, Response},
     operations::Control,
@@ -349,6 +351,11 @@ async fn dispatch_ui(
     path: &str,
     query: &str,
 ) -> Result<Value, ApiError> {
+    if let Some(tail) = path.strip_prefix("/v1/ui/meetings") {
+        if tail.is_empty() || tail.starts_with('/') {
+            return meetings::dispatch(app, request, tail, query).await;
+        }
+    }
     match (request.method.as_str(), path) {
         ("GET", "/v1/ui/history/learning") => Ok(super::history_learning::list(app)),
         ("POST", "/v1/ui/history/learning") => {

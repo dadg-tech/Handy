@@ -2641,6 +2641,36 @@ impl ModelManager {
         })
     }
 
+    pub(crate) fn meeting_diarizer_path(&self) -> Option<PathBuf> {
+        let (repository, revision, filename, _) = crate::catalog::meeting_diarizer_file();
+        hf_cached_path(repository, revision, filename).or_else(|| {
+            let local = self.models_dir.join(filename);
+            local.is_file().then_some(local)
+        })
+    }
+
+    pub(crate) async fn download_meeting_diarizer(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        if self.meeting_diarizer_path().is_some() {
+            return Ok(true);
+        }
+        let (repo_id, revision, filename, _) = crate::catalog::meeting_diarizer_file();
+        self.fetch_hf_file(
+            &FileTransfer {
+                label: "the meeting speaker model",
+                repo_id,
+                revision,
+                filename,
+                mirrors: crate::catalog::meeting_diarizer_mirrors(),
+                progress: ProgressTarget::own(crate::catalog::MEETING_DIARIZER_ID),
+            },
+            cancel,
+        )
+        .await
+    }
+
     pub fn cancel_download(&self, model_id: &str) -> Result<()> {
         debug!("ModelManager: cancel_download called for: {}", model_id);
 

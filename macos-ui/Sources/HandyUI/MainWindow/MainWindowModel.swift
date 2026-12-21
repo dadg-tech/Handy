@@ -143,6 +143,8 @@ final class MainWindowModel {
     var noticeRevision: UInt64 = 0
     let hud: HudState
     let voice: VoiceModeModel
+    let meetings = MeetingsModel()
+    var showMeetings = false
     var appearance: AppAppearance { hud.appearance }
     var debugMode: Bool { settings?.debugMode == true }
     var modelLoadStatus: ModelLoadStatus?
