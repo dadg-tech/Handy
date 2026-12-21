@@ -104,6 +104,7 @@ impl TranscriptionManager {
                     }
                     if let BatchBackend::Http(client) = &backend {
                         break client.transcribe(
+                            &self.app_handle,
                             chunk.samples(),
                             &settings,
                             setup.applied_language_hint.as_deref(),

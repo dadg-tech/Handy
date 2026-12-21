@@ -1536,8 +1536,12 @@ impl TranscriptionManager {
         } = batch;
         let traits = match backend {
             BatchBackend::Http(client) => {
-                let transcript =
-                    client.transcribe(&audio, &settings, setup.applied_language_hint.as_deref())?;
+                let transcript = client.transcribe(
+                    &self.app_handle,
+                    &audio,
+                    &settings,
+                    setup.applied_language_hint.as_deref(),
+                )?;
                 return Ok(RunOutcome {
                     setup,
                     text: transcript.text,

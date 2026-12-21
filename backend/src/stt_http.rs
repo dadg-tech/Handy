@@ -53,6 +53,7 @@ impl Client {
     /// Called on a blocking transcription worker, once per clip or file chunk.
     pub(crate) fn transcribe(
         &self,
+        app: &crate::runtime::Backend,
         samples: &[f32],
         settings: &AppSettings,
         language: Option<&str>,
@@ -80,6 +81,9 @@ impl Client {
             request = request.bearer_auth(key);
         }
         crate::runtime::block_on(async {
+            if !crate::settings::http_stt_still_allowed(app, settings) {
+                bail!("HTTP transcription settings changed. Retry to use the current settings.");
+            }
             let response = request.send().await.map_err(transport_error)?;
             if !response.status().is_success() {
                 bail!("HTTP STT returned {}", response.status());
@@ -119,6 +123,7 @@ fn transport_error(error: reqwest::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::backend_with_settings;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -188,6 +193,40 @@ mod tests {
         (client, worker)
     }
 
+    fn configured(client: &Client) -> AppSettings {
+        AppSettings {
+            stt_http_enabled: true,
+            stt_http_endpoint: client.url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejects_stale_uploads_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let original = configured(&client);
+        for change in [
+            |s: &mut AppSettings| s.stt_http_enabled = false,
+            |s: &mut AppSettings| s.stt_http_endpoint.push_str("/new"),
+            |s: &mut AppSettings| s.stt_http_api_key = "new-key".into(),
+            |s: &mut AppSettings| s.stt_http_model = "other".into(),
+        ] {
+            let mut current = original.clone();
+            change(&mut current);
+            let app = backend_with_settings(current);
+            let error = client
+                .transcribe(&app, &[0.1], &original, None)
+                .unwrap_err();
+            assert!(error.to_string().contains("settings changed"));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
     #[test]
     fn rejects_cleartext_api_key_to_remote_endpoint() {
         let client = Client::new("http://example.test").unwrap();
@@ -195,7 +234,8 @@ mod tests {
             stt_http_api_key: "test-key".into(),
             ..Default::default()
         };
-        let error = client.transcribe(&[], &settings, None).unwrap_err();
+        let app = backend_with_settings(configured(&client));
+        let error = client.transcribe(&app, &[], &settings, None).unwrap_err();
         assert!(error.to_string().contains("cleartext HTTP"));
     }
 
@@ -205,10 +245,11 @@ mod tests {
         let settings = AppSettings {
             stt_http_api_key: "test-key".into(),
             stt_http_model: "whisper-1".into(),
-            ..Default::default()
+            ..configured(&client)
         };
+        let app = backend_with_settings(settings.clone());
         let result = client
-            .transcribe(&[-1.0, 0.0, 0.5, 1.0], &settings, Some("en"))
+            .transcribe(&app, &[-1.0, 0.0, 0.5, 1.0], &settings, Some("en"))
             .unwrap();
         assert_eq!(result.text, "hello");
         assert_eq!(result.language.as_deref(), Some("en"));
@@ -242,9 +283,9 @@ mod tests {
     #[test]
     fn accepts_empty_speech_and_omits_unconfigured_fields() {
         let (client, worker) = serve("200 OK", r#"{"text":"  "}"#);
-        let result = client
-            .transcribe(&[0.1], &AppSettings::default(), None)
-            .unwrap();
+        let settings = configured(&client);
+        let app = backend_with_settings(settings.clone());
+        let result = client.transcribe(&app, &[0.1], &settings, None).unwrap();
         assert!(result.text.is_empty());
         let request = worker.join().unwrap();
         let wire = String::from_utf8_lossy(&request);
@@ -269,18 +310,16 @@ mod tests {
             ))
             .unwrap(),
         };
+        let settings = configured(&client);
+        let app = backend_with_settings(settings.clone());
         let error = client
-            .transcribe(&[0.1], &AppSettings::default(), None)
+            .transcribe(&app, &[0.1], &settings, None)
             .unwrap_err();
         assert_eq!(format!("{error:?}"), "HTTP STT request timed out");
     }
 
     #[test]
     fn rejects_redirects_http_errors_and_bad_json_without_echoing_secrets() {
-        let settings = AppSettings {
-            stt_http_api_key: "private-key".into(),
-            ..Default::default()
-        };
         for (status, body, expected) in [
             ("307 Temporary Redirect", "private-key", "307"),
             ("401 Unauthorized", "private-key", "401"),
@@ -288,7 +327,14 @@ mod tests {
             ("200 OK", r#"{"error":"private-key"}"#, "JSON"),
         ] {
             let (client, worker) = serve(status, body);
-            let error = client.transcribe(&[0.1], &settings, None).unwrap_err();
+            let settings = AppSettings {
+                stt_http_api_key: "private-key".into(),
+                ..configured(&client)
+            };
+            let app = backend_with_settings(settings.clone());
+            let error = client
+                .transcribe(&app, &[0.1], &settings, None)
+                .unwrap_err();
             worker.join().unwrap();
             assert!(error.to_string().contains(expected));
             assert!(!format!("{error:?}").contains("private-key"));

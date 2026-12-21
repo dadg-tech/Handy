@@ -1438,6 +1438,21 @@ pub fn get_settings(app: &Backend) -> AppSettings {
     (*settings_cache(app).get(|| load_settings(app))).clone()
 }
 
+pub(crate) fn http_stt_still_allowed(app: &Backend, expected: &AppSettings) -> bool {
+    let current = settings_cache(app).get(|| load_settings(app));
+    current.uses_http_stt()
+        && current.stt_http_endpoint == expected.stt_http_endpoint
+        && current.stt_http_api_key == expected.stt_http_api_key
+        && current.stt_http_model == expected.stt_http_model
+}
+
+#[cfg(test)]
+pub(crate) fn backend_with_settings(settings: AppSettings) -> Backend {
+    let app = Backend::new();
+    app.manage(SettingsCache(RwLock::new(Some(Arc::new(settings)))));
+    app
+}
+
 type Store = serde_json::Map<String, serde_json::Value>;
 
 fn read_store(path: &std::path::Path) -> anyhow::Result<Store> {
