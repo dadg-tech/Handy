@@ -55,14 +55,18 @@ impl TranscriptionManager {
                 text: String::new(),
                 language: None,
                 matched_whole_snippet: false,
+                voice_command: None,
             }));
         }
 
+        if !control.proceed() {
+            return Ok(None);
+        }
         if !settings.uses_http_stt() {
             self.touch_activity();
-            self.initiate_model_load(false);
+            self.ensure_selected_model(&settings)?;
         }
-        // Read once: the model can't change until the job ends.
+        // Build the run options once for the job's selected model.
         let BatchContext {
             settings,
             active_model,
@@ -102,6 +106,8 @@ impl TranscriptionManager {
                             setup.applied_language_hint.as_deref(),
                         )?;
                     }
+                    // A dictation profile can temporarily replace the job's model.
+                    self.ensure_selected_model(&settings)?;
                     attempts += 1;
                     // A fresh mark per chunk: a dictation's cancel stops only
                     // the chunk it caught, which is then tried again.
@@ -160,6 +166,7 @@ impl TranscriptionManager {
             text,
             language: Some(language),
             matched_whole_snippet,
+            voice_command: None,
         }))
     }
 }

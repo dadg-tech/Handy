@@ -316,6 +316,7 @@ impl TranscriptionJobManager {
             text,
             language,
             matched_whole_snippet,
+            ..
         }) = tm.transcribe_in_chunks(samples, &control)?
         else {
             return Ok(JobEnd::Cancelled);

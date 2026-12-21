@@ -226,12 +226,19 @@ struct VoiceSnippet: Codable, Equatable, Sendable, Identifiable {
     var trigger: String
     var expansion: String
     var enabled: Bool
+    var commandOnly: Bool
 
-    init(id: String, trigger: String, expansion: String, enabled: Bool = true) {
+    enum CodingKeys: String, CodingKey {
+        case id, trigger, expansion, enabled
+        case commandOnly = "command_only"
+    }
+
+    init(id: String, trigger: String, expansion: String, enabled: Bool = true, commandOnly: Bool = false) {
         self.id = id
         self.trigger = trigger
         self.expansion = expansion
         self.enabled = enabled
+        self.commandOnly = commandOnly
     }
 
     init(from decoder: Decoder) throws {
@@ -240,57 +247,7 @@ struct VoiceSnippet: Codable, Equatable, Sendable, Identifiable {
         trigger = try container.decodeIfPresent(String.self, forKey: .trigger) ?? ""
         expansion = try container.decodeIfPresent(String.self, forKey: .expansion) ?? ""
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-    }
-}
-
-/// Body for creating a profile with `POST /v1/profiles` (same keys as
-/// `settings::AppProfile`). `AppProfile` in Models.swift already decodes the
-/// server response; this mirrors the write shape with a memberwise initializer.
-struct ProfileCreateRequest: Codable, Equatable, Sendable {
-    var id: String
-    var name: String
-    var enabled: Bool
-    var appBundleIds: [String]
-    var appNamePatterns: [String]
-    var selectedLanguage: String?
-    var postProcessEnabled: Bool?
-    var postProcessPromptId: String?
-    var customWords: [String]
-    var autoSubmit: Bool?
-
-    enum CodingKeys: String, CodingKey {
-        case id, name, enabled
-        case appBundleIds = "app_bundle_ids"
-        case appNamePatterns = "app_name_patterns"
-        case selectedLanguage = "selected_language"
-        case postProcessEnabled = "post_process_enabled"
-        case postProcessPromptId = "post_process_prompt_id"
-        case customWords = "custom_words"
-        case autoSubmit = "auto_submit"
-    }
-
-    init(
-        id: String,
-        name: String,
-        enabled: Bool = true,
-        appBundleIds: [String] = [],
-        appNamePatterns: [String] = [],
-        selectedLanguage: String? = nil,
-        postProcessEnabled: Bool? = nil,
-        postProcessPromptId: String? = nil,
-        customWords: [String] = [],
-        autoSubmit: Bool? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.enabled = enabled
-        self.appBundleIds = appBundleIds
-        self.appNamePatterns = appNamePatterns
-        self.selectedLanguage = selectedLanguage
-        self.postProcessEnabled = postProcessEnabled
-        self.postProcessPromptId = postProcessPromptId
-        self.customWords = customWords
-        self.autoSubmit = autoSubmit
+        commandOnly = try container.decodeIfPresent(Bool.self, forKey: .commandOnly) ?? false
     }
 }
 
@@ -506,6 +463,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
     var controlApiEnabled: Bool
     var controlApiPort: Int
     var appProfilesEnabled: Bool
+    var voiceCommandsEnabled: Bool
 
     var muteWhileRecording: Bool
     var pauseMediaWhileRecording: Bool
@@ -571,6 +529,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         case sttHttpEndpoint = "stt_http_endpoint"
         case sttHttpModel = "stt_http_model"
         case appProfilesEnabled = "app_profiles_enabled"
+        case voiceCommandsEnabled = "voice_commands_enabled"
     }
 
     init() {
@@ -611,6 +570,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         sttHttpEndpoint = ""
         sttHttpModel = ""
         appProfilesEnabled = true
+        voiceCommandsEnabled = false
     }
 
     init(from decoder: Decoder) throws {
@@ -656,6 +616,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         let credentials = try decoder.container(keyedBy: CredentialKey.self)
         hasSttHttpApiKey = try !(credentials.decodeIfPresent(String.self, forKey: .apiKey) ?? "").isEmpty
         appProfilesEnabled = try container.decodeIfPresent(Bool.self, forKey: .appProfilesEnabled) ?? true
+        voiceCommandsEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceCommandsEnabled) ?? false
     }
 
     func provider(withId id: String) -> PostProcessProviderInfo? {
@@ -776,10 +737,6 @@ extension ControlApiClient {
     // Profiles (`getProfiles()` already exists in ControlApiClient.swift)
     func upsertProfile(_ profile: AppProfile) async throws -> AppProfile {
         try await post("/v1/profiles", body: profile)
-    }
-
-    func createProfile(_ request: ProfileCreateRequest) async throws -> AppProfile {
-        try await post("/v1/profiles", body: request)
     }
 
     func deleteProfile(id: String) async throws -> [AppProfile] {

@@ -38,6 +38,7 @@ pub enum NoticeCode {
     PasteFailed,
     PasteCopied,
     ReeditUnavailable,
+    VoiceCommandUnavailable,
     PasteBlockedElevated,
     NoMicrophone,
     MicrophoneSilent,
@@ -66,7 +67,8 @@ impl NoticeCode {
             Self::PostProcessFailed
             | Self::FilePostProcessFailed
             | Self::PasteCopied
-            | Self::ReeditUnavailable => NoticeLevel::Warning,
+            | Self::ReeditUnavailable
+            | Self::VoiceCommandUnavailable => NoticeLevel::Warning,
         }
     }
 }

@@ -184,6 +184,36 @@ pub fn apply_profile_to_settings(base: &AppSettings, profile: &AppProfile) -> Ap
     if let Some(auto_submit) = profile.auto_submit {
         settings.auto_submit = auto_submit;
     }
+    if let Some(id) = profile.selected_model.as_ref().filter(|id| !id.is_empty()) {
+        settings.selected_model.clone_from(id);
+        settings.stt_http_enabled = false;
+    }
+    if let Some(id) = profile
+        .post_process_provider_id
+        .as_ref()
+        .filter(|id| !id.is_empty())
+    {
+        settings.post_process_provider_id.clone_from(id);
+    }
+    settings.profile_formatting_prompt = profile
+        .formatting_prompt
+        .clone()
+        .filter(|prompt| !prompt.trim().is_empty())
+        .or_else(|| {
+            let id = profile.post_process_prompt_id.as_ref()?;
+            base.post_process_prompts
+                .iter()
+                .find(|prompt| &prompt.id == id)
+                .map(|prompt| prompt.prompt.clone())
+        });
+    settings.privacy_mode_ram_only |= profile.privacy_mode_ram_only == Some(true);
+    settings.redact_secrets_before_llm |= profile.redact_secrets_before_llm == Some(true);
+    settings.context_aware_post_processing &= profile.context_aware_post_processing != Some(false);
+    settings.include_recent_history_context &=
+        profile.include_recent_history_context != Some(false);
+    if let Some(enabled) = profile.voice_commands_enabled {
+        settings.voice_commands_enabled = enabled;
+    }
     let mut seen = HashSet::new();
     settings
         .custom_words
@@ -274,6 +304,49 @@ pub(crate) mod tests {
         assert!(resolve_profile(&profiles, &ActiveAppContext::default()).is_none());
         profiles[0].app_name_patterns = vec!["".into(), " ".into()];
         assert!(resolve_profile(&profiles, &ctx).is_none());
+    }
+
+    #[test]
+    fn advanced_overrides_stay_local_to_the_session_and_can_only_tighten_privacy() {
+        let base = AppSettings {
+            selected_model: "global".into(),
+            stt_http_enabled: true,
+            stt_http_endpoint: "https://example.test/stt".into(),
+            privacy_mode_ram_only: true,
+            redact_secrets_before_llm: false,
+            context_aware_post_processing: false,
+            include_recent_history_context: true,
+            ..AppSettings::default()
+        };
+        assert!(!base.voice_commands_enabled);
+
+        let overrides = profile(json!({
+            "id": "private-editor", "name": "Private editor", "selected_model": "on-device",
+            "post_process_provider_id": "custom", "formatting_prompt": "Use concise paragraphs.",
+            "privacy_mode_ram_only": false, "redact_secrets_before_llm": true,
+            "context_aware_post_processing": true, "include_recent_history_context": false,
+            "voice_commands_enabled": true
+        }));
+        let effective = apply_profile_to_settings(&base, &overrides);
+        assert_eq!(effective.selected_model, "on-device");
+        assert!(!effective.uses_http_stt());
+        assert_eq!(effective.post_process_provider_id, "custom");
+        assert_eq!(
+            effective.profile_formatting_prompt.as_deref(),
+            Some("Use concise paragraphs.")
+        );
+        assert!(effective.privacy_mode_ram_only);
+        assert!(effective.redact_secrets_before_llm);
+        assert!(!effective.context_aware_post_processing);
+        assert!(!effective.include_recent_history_context);
+        assert!(effective.voice_commands_enabled);
+        assert!(serde_json::to_value(effective)
+            .unwrap()
+            .get("profile_formatting_prompt")
+            .is_none());
+        assert_eq!(base.selected_model, "global");
+        assert!(base.uses_http_stt());
+        assert!(!base.voice_commands_enabled);
     }
 
     #[test]

@@ -423,6 +423,22 @@ pub struct AppProfile {
     pub custom_words: Vec<String>,
     #[serde(default)]
     pub auto_submit: Option<bool>,
+    #[serde(default)]
+    pub selected_model: Option<String>,
+    #[serde(default)]
+    pub post_process_provider_id: Option<String>,
+    #[serde(default)]
+    pub formatting_prompt: Option<String>,
+    #[serde(default)]
+    pub privacy_mode_ram_only: Option<bool>,
+    #[serde(default)]
+    pub redact_secrets_before_llm: Option<bool>,
+    #[serde(default)]
+    pub context_aware_post_processing: Option<bool>,
+    #[serde(default)]
+    pub include_recent_history_context: Option<bool>,
+    #[serde(default)]
+    pub voice_commands_enabled: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -443,8 +459,14 @@ pub struct VoiceSnippet {
     pub id: String,
     pub trigger: String,
     pub expansion: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub command_only: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 fn default_true() -> bool {
@@ -564,6 +586,10 @@ pub struct AppSettings {
     pub app_profiles_enabled: bool,
     #[serde(default)]
     pub app_profiles: Vec<AppProfile>,
+    #[serde(default)]
+    pub voice_commands_enabled: bool,
+    #[serde(skip)]
+    pub(crate) profile_formatting_prompt: Option<String>,
     #[serde(default = "default_edit_mode_prompt")]
     pub edit_mode_prompt: String,
     #[serde(default)]
@@ -1258,6 +1284,8 @@ pub fn get_default_settings() -> AppSettings {
         custom_words: Vec::new(),
         app_profiles_enabled: default_true(),
         app_profiles: Vec::new(),
+        voice_commands_enabled: false,
+        profile_formatting_prompt: None,
         edit_mode_prompt: default_edit_mode_prompt(),
         context_aware_post_processing: false,
         include_recent_history_context: false,

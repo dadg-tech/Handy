@@ -39,6 +39,7 @@ mod transcription_hook;
 mod tray;
 mod utils;
 pub mod voice;
+mod voice_commands;
 use crate::settings::get_settings;
 pub use cli::CliArgs;
 use env_filter::Builder as EnvFilterBuilder;
