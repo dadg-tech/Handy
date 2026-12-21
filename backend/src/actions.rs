@@ -1196,10 +1196,19 @@ impl ShortcutAction for TranscribeAction {
             .and_then(|profile| profile.post_process_enabled)
             .unwrap_or(self.post_process)
             && !post_process_paused();
-        let settings = profile.map_or_else(
+        let mut settings = profile.map_or_else(
             || base_settings.clone(),
             |profile| apply_profile_to_settings(&base_settings, profile),
         );
+        if settings
+            .learned_corrections
+            .iter()
+            .any(|item| item.project.is_some())
+        {
+            if let Some(document) = app_context.document_path() {
+                crate::history_learning::apply_project_vocabulary(&mut settings, &document);
+            }
+        }
         let selected_text = if binding_id == "edit_selection" {
             let selection = crate::macos_ax::read_selected_text()
                 .filter(|text| !text.trim().is_empty())

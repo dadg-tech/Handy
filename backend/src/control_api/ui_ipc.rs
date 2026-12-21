@@ -349,6 +349,10 @@ async fn dispatch_ui(
     query: &str,
 ) -> Result<Value, ApiError> {
     match (request.method.as_str(), path) {
+        ("GET", "/v1/ui/history/learning") => Ok(super::history_learning::list(app)),
+        ("POST", "/v1/ui/history/learning") => {
+            super::history_learning::run(app, parse_body(&request.body)?).await
+        }
         ("POST", "/v1/ui/window-ack") => {
             #[derive(Deserialize)]
             struct Ack {

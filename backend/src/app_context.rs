@@ -43,8 +43,16 @@ pub fn active_edit_context() -> ActiveAppContext {
 }
 
 impl ActiveAppContext {
+    pub(crate) fn document_path(&self) -> Option<std::path::PathBuf> {
+        let document = macos::focused_window_string(self.pid?, "AXDocument")?;
+        let url = reqwest::Url::parse(&document).ok()?;
+        url.to_file_path().ok()?.canonicalize().ok()
+    }
+
     pub(crate) fn with_window_title(self) -> Self {
-        let window_title = self.pid.and_then(macos::focused_window_title);
+        let window_title = self
+            .pid
+            .and_then(|pid| macos::focused_window_string(pid, "AXTitle"));
         Self {
             window_title,
             ..self
@@ -100,7 +108,7 @@ mod macos {
         }
     }
 
-    pub(super) fn focused_window_title(pid: i32) -> Option<String> {
+    pub(super) fn focused_window_string(pid: i32, attribute: &str) -> Option<String> {
         // SAFETY: AX creates an application element for the supplied PID.
         let app = unsafe { AXUIElementCreateApplication(pid) };
         if app.is_null() {
@@ -116,12 +124,12 @@ mod macos {
         }
         // SAFETY: window was checked to be an AXUIElement.
         unsafe { AXUIElementSetMessagingTimeout(window.0, 0.15) };
-        let title = window.copy_attribute("AXTitle")?;
-        // SAFETY: title owns a live CF value. CFString bridges to NSString.
-        if unsafe { CFGetTypeID(title.0) != CFStringGetTypeID() } {
+        let value = window.copy_attribute(attribute)?;
+        // SAFETY: value owns a live CF value. CFString bridges to NSString.
+        if unsafe { CFGetTypeID(value.0) != CFStringGetTypeID() } {
             return None;
         }
-        Some(unsafe { &*title.0.cast::<NSString>() }.to_string())
+        Some(unsafe { &*value.0.cast::<NSString>() }.to_string())
     }
 }
 

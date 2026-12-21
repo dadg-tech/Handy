@@ -1069,11 +1069,11 @@ struct PatchArgs {
     patch: Value,
 }
 #[derive(Deserialize)]
-struct DictionaryArgs {
+pub(super) struct DictionaryArgs {
     #[serde(default)]
-    add: Vec<String>,
+    pub add: Vec<String>,
     #[serde(default)]
-    remove: Vec<String>,
+    pub remove: Vec<String>,
 }
 #[derive(Deserialize)]
 struct PromptArgs {
@@ -1138,6 +1138,7 @@ fn update(
         _ => unreachable!("only settings operations run here"),
     };
 
+    super::history_learning::reconcile(&mut settings);
     write_settings(app, settings.clone());
     if operation == Operation::PatchSettings {
         if let Err(error) = apply_audio_settings(app, &previous, &settings) {
@@ -1243,6 +1244,20 @@ fn delete_by_id<T: Serialize>(
         return Err(ApiError(404, format!("{label} not found")));
     }
     serialize(items)
+}
+
+pub(super) fn change_learning_settings(
+    app: &Backend,
+    change: impl FnOnce(&mut AppSettings) -> Result<(), ApiError>,
+) -> Result<Value, ApiError> {
+    let _guard = SETTINGS_UPDATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut settings = get_settings(app);
+    change(&mut settings)?;
+    crate::settings::persist_settings(app, &settings).map_err(ApiError::internal)?;
+    settings_changed(app, false);
+    serialize(settings.learned_corrections)
 }
 
 fn settings_changed(app: &Backend, microphone_changed: bool) {
@@ -1379,6 +1394,7 @@ fn apply_runtime_settings(
 }
 
 fn redact(mut settings: AppSettings) -> AppSettings {
+    settings.learned_corrections.clear();
     for key in settings
         .post_process_api_keys
         .values_mut()
@@ -1408,6 +1424,12 @@ fn apply_patch(current: &AppSettings, mut patch: Value) -> Result<AppSettings, A
         {
             return Err(ApiError(412, "HTTP transcription settings changed".into()));
         }
+    }
+    if patch.get("learned_corrections").is_some() {
+        return Err(ApiError(
+            403,
+            "Learned corrections require private History IPC".into(),
+        ));
     }
     if patch.get("external_script_path").is_some()
         || patch.get("paste_method").and_then(Value::as_str) == Some("external_script")
@@ -1550,7 +1572,7 @@ fn merge_patch(target: &mut Value, patch: Value) {
     }
 }
 
-fn update_dictionary(words: &mut Vec<String>, args: DictionaryArgs) {
+pub(super) fn update_dictionary(words: &mut Vec<String>, args: DictionaryArgs) {
     let removed: HashSet<_> = args.remove.into_iter().collect();
     let mut seen = HashSet::new();
     words.extend(args.add);

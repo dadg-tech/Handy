@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct HistoryView: View {
     @Environment(\.strings) private var t
     @Environment(\.roseMotion) private var motion
+    @ViewState private var showLearningReview = false
     @Bindable var model: MainWindowModel
     let client: ControlApiClient
 
@@ -55,6 +56,9 @@ struct HistoryView: View {
                 }
             }
             dropStrip
+                .sheet(isPresented: $showLearningReview) {
+                    HistoryLearningReviewView(client: client)
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDrop(of: [UTType.fileURL], isTargeted: $model.historyDropTargeted) { providers in
@@ -106,6 +110,14 @@ struct HistoryView: View {
                 .accessibilityHint(t("Choose a file to transcribe"))
                 .fixedSize()
             }
+            Spacer()
+            Button {
+                showLearningReview = true
+            } label: {
+                Label(t("Learned Corrections"), systemImage: "text.badge.checkmark")
+            }
+            .buttonStyle(RosePillButtonStyle())
+            .help(t("Review learned corrections and import vocabulary"))
         }
         .frame(maxWidth: .infinity)
         .padding(8)
@@ -209,6 +221,8 @@ private struct HistoryRow: View {
     @Environment(\.strings) private var t
     @Environment(\.roseMotion) private var motion
     @ViewState private var retryCount = 0
+    @ViewState private var tool: HistoryRowTool?
+
     let entry: HistoryEntry
     @Bindable var model: MainWindowModel
     let client: ControlApiClient
@@ -280,6 +294,12 @@ private struct HistoryRow: View {
         .modifier(RoseGlassCard(tint: RoseGlass.rose, strength: playing ? 0.13 : 0, highlighted: playing))
         .modifier(RoseHoverCard())
         .animation(motion.snappy, value: playing)
+        .sheet(item: $tool) { tool in
+            switch tool {
+            case .correction: HistoryCorrectionView(entry: entry, client: client)
+            case .comparison: HistoryModelComparisonView(entry: entry, client: client)
+            }
+        }
     }
 
     @ViewBuilder
@@ -349,6 +369,19 @@ private struct HistoryRow: View {
             .accessibilityLabel(t("Retry transcription"))
             .accessibilityHint(entry.title)
 
+            Menu {
+                Button(t("Correct Transcription"), systemImage: "pencil") { tool = .correction }
+                    .disabled(entry.displayText.isEmpty)
+                Button(t("Compare Local Models"), systemImage: "waveform.path") { tool = .comparison }
+            } label: {
+                actionLabel("ellipsis", title: t("Transcription Tools"))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(t("Transcription Tools"))
+            .accessibilityLabel(t("Transcription Tools"))
+
             Button(role: .destructive) {
                 Task { await model.deleteHistoryEntry(entry, client: client) }
             } label: {
@@ -387,4 +420,12 @@ private struct HistoryRow: View {
         let date = Date(timeIntervalSince1970: TimeInterval(entry.timestamp))
         return date.formatted(.dateTime.day().month().hour().minute().locale(t.locale))
     }
+}
+
+
+private enum HistoryRowTool: String, Identifiable {
+    case correction
+    case comparison
+
+    var id: Self { self }
 }

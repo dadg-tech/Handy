@@ -425,7 +425,7 @@ pub struct AppProfile {
     pub auto_submit: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ReplacementRule {
     pub id: String,
     pub pattern: String,
@@ -581,6 +581,8 @@ pub struct AppSettings {
 
     #[serde(default)]
     pub replacement_rules: Vec<ReplacementRule>,
+    #[serde(default)]
+    pub(crate) learned_corrections: Vec<crate::history_learning::LearnedCorrection>,
     #[serde(default)]
     pub voice_snippets: Vec<VoiceSnippet>,
     #[serde(default)]
@@ -1265,6 +1267,7 @@ pub fn get_default_settings() -> AppSettings {
         redact_secrets_before_llm: true,
 
         replacement_rules: Vec::new(),
+        learned_corrections: Vec::new(),
         voice_snippets: Vec::new(),
         model_unload_timeout: ModelUnloadTimeout::default(),
         word_correction_threshold: default_word_correction_threshold(),
@@ -1387,10 +1390,11 @@ impl SettingsCache {
         Arc::clone(cached.get_or_insert_with(|| Arc::new(load())))
     }
 
-    fn write(&self, persist: impl FnOnce()) {
+    fn write<T>(&self, persist: impl FnOnce() -> T) -> T {
         let mut cached = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        persist();
+        let result = persist();
         *cached = None;
+        result
     }
 }
 
@@ -1446,7 +1450,7 @@ fn settings_path(app: &Backend) -> anyhow::Result<std::path::PathBuf> {
 }
 
 fn load_settings(app: &Backend) -> AppSettings {
-    match settings_path(app).and_then(|path| load_store(&path)) {
+    match settings_path(app).and_then(|path| load_store(&path, true)) {
         Ok(settings) => settings,
         Err(error) => {
             warn!("Cannot read settings; leaving the store untouched: {error}");
@@ -1455,7 +1459,28 @@ fn load_settings(app: &Backend) -> AppSettings {
     }
 }
 
-fn load_store(path: &std::path::Path) -> anyhow::Result<AppSettings> {
+pub(crate) fn initialize_local_transcription_settings(
+    app: &Backend,
+    language: Option<&str>,
+) -> anyhow::Result<()> {
+    let settings = local_transcription_settings(load_store(&settings_path(app)?, false)?, language);
+    app.manage(SettingsCache(RwLock::new(Some(Arc::new(settings)))));
+    Ok(())
+}
+
+fn local_transcription_settings(mut settings: AppSettings, language: Option<&str>) -> AppSettings {
+    settings.stt_http_enabled = false;
+    settings.translate_to_english = false;
+    settings.model_unload_timeout = ModelUnloadTimeout::Never;
+    settings.selected_language = language.unwrap_or("auto").to_string();
+    settings.custom_words.clear();
+    settings.replacement_rules.clear();
+    settings.learned_corrections.clear();
+    settings.voice_snippets.clear();
+    settings
+}
+
+fn load_store(path: &std::path::Path, writable: bool) -> anyhow::Result<AppSettings> {
     let store = read_store(path)?;
     let (mut settings, mut updated) = if let Some(value) = store.get("settings") {
         let (mut settings, mut updated) = match AppSettings::deserialize(value) {
@@ -1477,7 +1502,7 @@ fn load_store(path: &std::path::Path) -> anyhow::Result<AppSettings> {
         (get_default_settings(), true)
     };
     updated |= ensure_post_process_defaults(&mut settings);
-    if updated {
+    if updated && writable {
         if let Err(error) = save_store(path, store, &settings) {
             warn!("Cannot persist settings migration: {error}");
         }
@@ -1713,15 +1738,42 @@ pub(crate) fn with_disk_job_settings<T>(operation: impl FnOnce() -> T) -> T {
 }
 
 pub fn write_settings(app: &Backend, settings: AppSettings) {
+    if let Err(error) = persist_settings(app, &settings) {
+        log::error!("Cannot save settings: {error}");
+    }
+}
+
+pub(crate) fn persist_settings(app: &Backend, settings: &AppSettings) -> anyhow::Result<()> {
     with_disk_job_settings(|| {
         settings_cache(app).write(|| {
-            let result = settings_path(app)
-                .and_then(|path| save_store(&path, read_store(&path)?, &settings));
-            if let Err(error) = result {
-                log::error!("Cannot save settings: {error}");
-            }
-        });
-    });
+            let path = settings_path(app)?;
+            save_store(&path, read_store(&path)?, settings)
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn local_only_settings_keep_saved_http_and_model_selection_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SETTINGS_STORE_PATH);
+    let saved = serde_json::json!({"settings": {
+        "stt_http_enabled": true,
+        "stt_http_endpoint": "http://127.0.0.1:9999",
+        "selected_model": "persisted",
+        "selected_language": "ru",
+        "translate_to_english": true,
+        "custom_words": ["Private"]
+    }})
+    .to_string();
+    std::fs::write(&path, &saved).unwrap();
+
+    let settings = local_transcription_settings(load_store(&path, false).unwrap(), Some("en"));
+    assert!(!settings.uses_http_stt());
+    assert!(!settings.translate_to_english);
+    assert!(settings.custom_words.is_empty());
+    assert_eq!(settings.selected_language, "en");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
 }
 
 #[cfg(test)]
@@ -1774,7 +1826,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_STORE_PATH);
         std::fs::write(&path, br#"{"other":42,"settings":{"selected_model":"model","push_to_talk":true,"unknown":"kept","log_level":4}}"#).unwrap();
-        let settings = load_store(&path).unwrap();
+        let settings = load_store(&path, true).unwrap();
         assert_eq!(settings.shortcut_activation, ShortcutActivation::PushToTalk);
         assert_eq!(settings.selected_model, "model");
         let store = read_store(&path).unwrap();
@@ -1789,7 +1841,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_STORE_PATH);
         std::fs::write(&path, b"{broken").unwrap();
-        assert!(load_store(&path).is_err());
+        assert!(load_store(&path, true).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
     }
 
