@@ -1001,6 +1001,7 @@ async fn send_partial_chunks(
             text,
             language,
             matched_whole_snippet,
+            timed_segments,
             ..
         } = match result {
             Ok(result) => result,
@@ -1078,6 +1079,7 @@ async fn send_partial_chunks(
                 post_process_prompt: processed.post_process_prompt,
                 language,
                 save_in_ram: true,
+                timed_segments,
             };
             if cancelled() {
                 return None;
@@ -1666,6 +1668,7 @@ impl ShortcutAction for TranscribeAction {
                             text: transcription,
                             language,
                             matched_whole_snippet,
+                            timed_segments,
                             ..
                         }) => {
                             debug!(
@@ -1725,6 +1728,7 @@ impl ShortcutAction for TranscribeAction {
                                 post_process_prompt: processed.post_process_prompt,
                                 language,
                                 save_in_ram: true,
+                                timed_segments,
                             };
 
                             if editing && processed.post_process_failed {
@@ -1966,6 +1970,7 @@ impl ShortcutAction for TranscribeAction {
                                 post_process_prompt: None,
                                 language: None,
                                 save_in_ram: false,
+                                timed_segments: None,
                             });
                             set_tray_state(&ah, TrayIconState::Idle);
                             emit_transcription_complete(

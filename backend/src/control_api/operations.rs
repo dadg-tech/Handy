@@ -773,7 +773,9 @@ impl Control {
                     id: i64,
                 }
                 let args: IdArgs = decode(arguments)?;
-                app.state::<Arc<TranscriptionJobManager>>().retry(args.id);
+                app.state::<Arc<TranscriptionJobManager>>()
+                    .retry(args.id)
+                    .map_err(|error| ApiError::bad(error.to_string()))?;
                 crate::events::publish_history_changed(app);
                 Ok(json!({"ok": true, "id": args.id}))
             }

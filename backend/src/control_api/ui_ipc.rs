@@ -11,6 +11,7 @@ use super::{
     sse::{self, SSE_CAPACITY},
     VERSION,
 };
+use crate::managers::{history::HistoryManager, transcription_jobs::TranscriptionJobManager};
 use crate::runtime::Backend;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -353,6 +354,38 @@ async fn dispatch_ui(
         ("POST", "/v1/ui/history/learning") => {
             super::history_learning::run(app, parse_body(&request.body)?).await
         }
+        ("GET", "/v1/ui/history/jobs") => {
+            let jobs = app.state::<Arc<TranscriptionJobManager>>();
+            Ok(json!(jobs.active_jobs()))
+        }
+        ("POST", "/v1/ui/history/import") => {
+            #[derive(Deserialize)]
+            struct Import {
+                paths: Vec<PathBuf>,
+            }
+            let args: Import = parse_body(&request.body)?;
+            let jobs = app.state::<Arc<TranscriptionJobManager>>().clone();
+            history_operation(move || jobs.import_paths(args.paths)).await
+        }
+        ("GET", "/v1/ui/history/watched-folders") => {
+            let jobs = app.state::<Arc<TranscriptionJobManager>>().clone();
+            history_operation(move || jobs.watched_folders()).await
+        }
+        ("POST", "/v1/ui/history/watched-folders") => {
+            #[derive(Deserialize)]
+            struct Watch {
+                path: PathBuf,
+                watching: bool,
+            }
+            let args: Watch = parse_body(&request.body)?;
+            let jobs = app.state::<Arc<TranscriptionJobManager>>().clone();
+            history_operation(move || jobs.set_watched_folder(args.path, args.watching)).await
+        }
+        ("GET", path) if timed_history_id(path).is_some() => {
+            let id = timed_history_id(path).ok_or_else(|| ApiError::bad("Invalid history id"))?;
+            let history = app.state::<Arc<HistoryManager>>().clone();
+            history_operation(move || history.timed_segments(id)).await
+        }
         ("POST", "/v1/ui/window-ack") => {
             #[derive(Deserialize)]
             struct Ack {
@@ -511,6 +544,23 @@ async fn dispatch_ui(
         }
         _ => Err(ApiError(404, "Endpoint not found".into())),
     }
+}
+
+fn timed_history_id(path: &str) -> Option<i64> {
+    path.strip_prefix("/v1/ui/history/")?
+        .strip_suffix("/timed-segments")?
+        .parse()
+        .ok()
+}
+
+async fn history_operation<T: Serialize + Send + 'static>(
+    operation: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<Value, ApiError> {
+    let value = tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::bad(error.to_string()))?;
+    serde_json::to_value(value).map_err(ApiError::internal)
 }
 
 fn parse_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, ApiError> {
@@ -758,6 +808,27 @@ mod tests {
         assert_eq!(error.0, 404);
         assert!(is_ui_path("/v1/ui/window-ack"));
         assert!(!is_ui_path("/v1/status"));
+    }
+
+    #[test]
+    fn timed_segments_and_folder_import_are_private_history_routes() {
+        let path = "/v1/ui/history/42/timed-segments";
+        assert_eq!(timed_history_id(path), Some(42));
+        assert_eq!(timed_history_id("/v1/ui/history/42/audio-path"), None);
+        for (method, path) in [
+            ("GET", path),
+            ("GET", "/v1/ui/history/jobs"),
+            ("GET", "/v1/ui/history/watched-folders"),
+            ("POST", "/v1/ui/history/import"),
+        ] {
+            assert!(is_ui_path(path));
+            assert_eq!(
+                super::super::rest_operation(&request(method, path, "{}"), path, "")
+                    .unwrap_err()
+                    .0,
+                404
+            );
+        }
     }
 
     #[test]

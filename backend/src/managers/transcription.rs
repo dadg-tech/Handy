@@ -1320,6 +1320,7 @@ impl TranscriptionManager {
                 language: None,
                 matched_whole_snippet: false,
                 voice_command: None,
+                timed_segments: None,
             });
         }
 
@@ -1330,6 +1331,8 @@ impl TranscriptionManager {
         let language = outcome
             .setup
             .spoken_language(outcome.model_detected_language.as_deref());
+        let mut outcome = outcome;
+        let timed_segments = outcome.timed_segments.take();
         let voice_command = if allow_commands && settings.voice_commands_enabled {
             crate::voice_commands::recognize(&outcome.text, &settings.voice_snippets)
         } else {
@@ -1371,6 +1374,7 @@ impl TranscriptionManager {
             language: Some(language),
             matched_whole_snippet,
             voice_command,
+            timed_segments,
         })
     }
 
@@ -1538,6 +1542,7 @@ impl TranscriptionManager {
                     setup,
                     text: transcript.text,
                     model_detected_language: transcript.language,
+                    timed_segments: None,
                 });
             }
             BatchBackend::Local(traits) => traits,
@@ -1557,15 +1562,17 @@ impl TranscriptionManager {
         };
         let mut transcripts = Vec::with_capacity(cuts.len() + 1);
         let mut start = 0;
+        let mut timed_segments = Some(Vec::new());
         for end in cuts.into_iter().chain([audio.len()]) {
             let pcm = Pcm {
                 samples: Arc::clone(&audio),
                 range: start..end,
             };
-            transcripts.push(
-                self.run_batch(mark, pcm, &setup.run_options, &active_model)
-                    .map_err(engine_error)?,
-            );
+            let transcript = self
+                .run_batch(mark, pcm, &setup.run_options, &active_model)
+                .map_err(engine_error)?;
+            job::append_timed_segments(&mut timed_segments, &transcript, start, end - start);
+            transcripts.push(transcript);
             start = end;
         }
         let (text, model_detected_language) = join_chunks(transcripts);
@@ -1573,6 +1580,7 @@ impl TranscriptionManager {
             setup,
             text,
             model_detected_language,
+            timed_segments: timed_segments.filter(|segments| !segments.is_empty()),
         })
     }
 
@@ -1627,11 +1635,20 @@ struct BatchContext {
     setup: RunSetup,
 }
 
+/// Model-produced text aligned to the original audio, in milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimedSegment {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
+
 /// A finished transcription.
 pub struct Transcription {
     pub text: String,
     pub matched_whole_snippet: bool,
     pub(crate) voice_command: Option<crate::voice_commands::VoiceCommand>,
+    pub timed_segments: Option<Vec<TimedSegment>>,
     /// The language it ran in and how that was chosen; `None` when there was
     /// no audio to run.
     pub language: Option<LanguageDecision>,
@@ -1644,6 +1661,7 @@ struct RunOutcome {
     text: String,
     /// The language the model itself detected, if it reported one.
     model_detected_language: Option<String>,
+    timed_segments: Option<Vec<TimedSegment>>,
 }
 
 /// One transcription's final text: its output language resolved, then
@@ -1653,6 +1671,7 @@ fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> (String, bool) {
         setup,
         text,
         model_detected_language,
+        ..
     } = outcome;
     let output_language = setup.output_language(settings, model_detected_language);
     debug!("Output language evidence: {:?}", output_language);

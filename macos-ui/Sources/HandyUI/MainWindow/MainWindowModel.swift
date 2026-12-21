@@ -191,7 +191,6 @@ final class MainWindowModel {
     private(set) var loadedHistoryQuery = ""
     var historyQuery = ""
     var historyDropTargeted = false
-    var isTranscribingFile = false
     var copiedHistoryId: Int64?
     var playingHistoryId: Int64?
 
@@ -212,6 +211,7 @@ final class MainWindowModel {
     var showPermissionsOnboarding = false
     private var didEvaluateOnboarding = false
 
+    private var playbackRequest = 0
     private var audioPlayer: AVAudioPlayer?
     private var playbackDelegate: HistoryPlaybackDelegate?
     private var keyMonitor: Any?
@@ -690,26 +690,25 @@ final class MainWindowModel {
         }
     }
 
-    func transcribeFile(path: String, client: ControlApiClient) async {
-        isTranscribingFile = true
-        defer { isTranscribingFile = false }
-        do {
-            _ = try await client.transcribeFile(path: path)
-            lastError = nil
-            await refreshHistory(client: client)
-        } catch {
-            lastError = Self.errorMessage(error)
-        }
-    }
-
     func togglePlayback(for entry: HistoryEntry, client: ControlApiClient) async {
         if playingHistoryId == entry.id {
             stopPlayback()
+        } else {
+            await playHistoryEntry(entry, at: 0, client: client)
+        }
+    }
+
+    func playHistoryEntry(_ entry: HistoryEntry, at startMs: Int64, client: ControlApiClient) async {
+        let seconds = Double(max(0, startMs)) / 1000
+        if playingHistoryId == entry.id, let audioPlayer {
+            audioPlayer.currentTime = min(seconds, audioPlayer.duration)
             return
         }
         stopPlayback()
+        let request = playbackRequest
         do {
             let response = try await client.historyAudioPath(id: entry.id)
+            guard request == playbackRequest, !Task.isCancelled else { return }
             let url = URL(fileURLWithPath: response.path)
             let player = try AVAudioPlayer(contentsOf: url)
             let delegate = HistoryPlaybackDelegate(id: entry.id) { [weak self] id in
@@ -721,7 +720,9 @@ final class MainWindowModel {
                 }
             }
             player.delegate = delegate
-            guard player.prepareToPlay(), player.play() else {
+            player.prepareToPlay()
+            player.currentTime = min(seconds, player.duration)
+            guard player.play() else {
                 lastError = "Could not play the recording."
                 return
             }
@@ -730,11 +731,13 @@ final class MainWindowModel {
             playingHistoryId = entry.id
             lastError = nil
         } catch {
+            guard request == playbackRequest, !Task.isCancelled else { return }
             lastError = Self.errorMessage(error)
         }
     }
 
     func stopPlayback() {
+        playbackRequest += 1
         audioPlayer?.stop()
         audioPlayer = nil
         playbackDelegate = nil

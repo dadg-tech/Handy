@@ -559,6 +559,9 @@ struct HistoryEntry: Codable, Equatable, Sendable, Identifiable {
     var sourceName: String?
     var language: String?
     var languageSource: String?
+    var hasTimedSegments: Bool?
+    var audioPending: Bool?
+    var jobOutcome: HistoryJobStatus?
 
     var displayText: String {
         if let processed = postProcessedText, !processed.isEmpty {
@@ -580,7 +583,48 @@ struct HistoryEntry: Codable, Equatable, Sendable, Identifiable {
         case sourceName = "source_name"
         case language
         case languageSource = "language_source"
+        case hasTimedSegments = "has_timed_segments"
+        case audioPending = "audio_pending"
+        case jobOutcome = "job_outcome"
     }
+}
+
+struct HistoryTimedSegment: Codable, Equatable, Sendable {
+    var startMs: Int64
+    var endMs: Int64
+    var text: String
+
+    enum CodingKeys: String, CodingKey {
+        case startMs = "start_ms"
+        case endMs = "end_ms"
+        case text
+    }
+}
+
+struct HistoryJobStatus: Codable, Equatable, Sendable {
+    var state: String
+    var percent: Int?
+    var error: String?
+}
+
+struct HistoryJob: Decodable, Sendable {
+    var entryId: Int64
+    var status: HistoryJobStatus
+
+    enum CodingKeys: String, CodingKey {
+        case entryId = "entry_id"
+        case status
+    }
+}
+
+struct HistoryBatchImport: Decodable, Sendable {
+    struct Failure: Decodable, Sendable {
+        var path: String
+        var error: String
+    }
+
+    var queued: Int
+    var failures: [Failure]
 }
 
 struct HistoryPage: Codable, Equatable, Sendable {
@@ -667,6 +711,7 @@ struct SettingsPayload: Codable, Equatable, Sendable {
     var startHidden: Bool?
     var autostartEnabled: Bool?
     var showTrayIcon: Bool?
+    var privacyModeRamOnly: Bool?
     var bindings: [String: ShortcutBindingInfo]?
 
     enum CodingKeys: String, CodingKey {
@@ -693,6 +738,7 @@ struct SettingsPayload: Codable, Equatable, Sendable {
         case startHidden = "start_hidden"
         case autostartEnabled = "autostart_enabled"
         case showTrayIcon = "show_tray_icon"
+        case privacyModeRamOnly = "privacy_mode_ram_only"
         case bindings
     }
 }
@@ -1026,10 +1072,6 @@ struct HistorySaveResponse: Codable, Equatable, Sendable {
 }
 
 struct HistoryAudioPathResponse: Codable, Equatable, Sendable {
-    var path: String
-}
-
-struct TranscribeFileRequest: Codable, Equatable, Sendable {
     var path: String
 }
 

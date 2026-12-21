@@ -6,6 +6,7 @@ mod utils;
 mod visualizer;
 
 pub use decode::decode_audio_file;
+pub(crate) use decode::decode_audio_file_until;
 pub use device::{list_output_devices, output_device_name, OutputDeviceInfo};
 pub(crate) use sink::PauseChunks;
 pub use sink::{

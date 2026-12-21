@@ -58,6 +58,13 @@ fn open_audio_file(path: &Path) -> Result<File> {
 /// The whole of `path`'s first audio track, downmixed to mono and resampled
 /// to 16 kHz.
 pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
+    decode_audio_file_until(path, || true)?.ok_or_else(|| anyhow!("Audio decode cancelled"))
+}
+
+pub(crate) fn decode_audio_file_until(
+    path: &Path,
+    proceed: impl Fn() -> bool,
+) -> Result<Option<Vec<f32>>> {
     let file = open_audio_file(path)?;
     let source = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -88,6 +95,9 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
     let mut buffer: Option<SampleBuffer<f32>> = None;
 
     loop {
+        if !proceed() {
+            return Ok(None);
+        }
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             // The end of the stream.
@@ -141,7 +151,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
         resampled.rate,
         path.display()
     );
-    resampled.finish()
+    resampled.finish().map(Some)
 }
 
 /// Mono audio at the file's rate in, 16 kHz out, one resampler step at a

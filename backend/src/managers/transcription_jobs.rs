@@ -1,6 +1,8 @@
 //! Background transcriptions (a file, or an entry transcribed again), one at
 //! a time in chunks that yield to dictation. Progress is kept in memory.
 
+pub(crate) mod imports;
+
 use crate::runtime::Backend as EngineContext;
 use anyhow::{anyhow, Result};
 use log::{error, info, warn};
@@ -8,14 +10,14 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use crate::actions::process_transcription_output;
-use crate::audio_toolkit::{decode_audio_file, read_wav_samples};
+use crate::audio_toolkit::{audio::decode_audio_file_until, read_wav_samples};
 use crate::managers::history::{HistoryEntry, HistoryManager};
 use crate::managers::transcription::{
     panic_payload_message, ChunkControl, Transcription, TranscriptionManager,
@@ -34,8 +36,9 @@ pub enum TranscriptionJobStatus {
     Running {
         percent: u8,
     },
-    /// The entry has its new text, or the job was cancelled.
+    /// The entry has its new text.
     Finished,
+    Cancelled,
     Failed {
         error: String,
     },
@@ -51,6 +54,7 @@ pub struct TranscriptionJob {
 struct Running {
     entry_id: i64,
     cancelled: Arc<AtomicBool>,
+    percent: u8,
 }
 
 #[derive(Default)]
@@ -104,6 +108,7 @@ impl TranscriptionJobManager {
             .name("transcription-jobs".into())
             .spawn(move || runner.run_jobs())
             .expect("Failed to start the transcription job thread");
+        manager.start_folder_watcher();
         manager
     }
 
@@ -118,18 +123,8 @@ impl TranscriptionJobManager {
     pub fn transcribe_file(&self, path: PathBuf) -> Result<HistoryEntry> {
         let hm = self.app.state::<Arc<HistoryManager>>();
         hm.ensure_disk_jobs_allowed()?;
-        // A malformed file may panic the decoder.
-        let samples = catch_unwind(AssertUnwindSafe(|| decode_audio_file(&path))).unwrap_or_else(
-            |payload| {
-                Err(anyhow!(
-                    "Failed to read the file: {}",
-                    panic_payload_message(payload.as_ref())
-                ))
-            },
-        )?;
-        if samples.is_empty() {
-            return Err(anyhow!("The file has no audio"));
-        }
+        let samples =
+            decode_import(&path, || true)?.ok_or_else(|| anyhow!("Audio decode cancelled"))?;
 
         let file_name = format!(
             "handy-file-{}.wav",
@@ -145,16 +140,45 @@ impl TranscriptionJobManager {
         Ok(entry)
     }
 
+    pub(crate) fn active_jobs(&self) -> Vec<TranscriptionJob> {
+        let jobs = self.lock();
+        let queued = jobs
+            .retries
+            .iter()
+            .chain(&jobs.files)
+            .map(|&entry_id| TranscriptionJob {
+                entry_id,
+                status: TranscriptionJobStatus::Queued,
+            });
+        let running = jobs.running.iter().map(|running| TranscriptionJob {
+            entry_id: running.entry_id,
+            status: TranscriptionJobStatus::Running {
+                percent: running.percent,
+            },
+        });
+        queued.chain(running).collect()
+    }
+
+    fn import_entry(&self, path: &Path, watched: Option<(&Path, &str)>) -> Result<bool> {
+        let history = self.app.state::<Arc<HistoryManager>>();
+        if let Some(entry) = history.queue_file_entry(path, watched)? {
+            self.queue(entry.id, false);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Queues the entry to be transcribed again from its recording, ahead
     /// of any file.
-    pub fn retry(&self, entry_id: i64) {
-        let hm = self.app.state::<Arc<HistoryManager>>();
-        if let Err(error) = hm.ensure_disk_jobs_allowed() {
-            let status = self.report_failure(entry_id, error.to_string());
-            self.emit(entry_id, status);
-            return;
+    pub fn retry(&self, entry_id: i64) -> Result<()> {
+        self.app
+            .state::<Arc<HistoryManager>>()
+            .ensure_disk_jobs_allowed()?;
+        if entry_id <= 0 {
+            return Err(anyhow!("This entry has no stored audio"));
         }
         self.queue(entry_id, true);
+        Ok(())
     }
 
     fn report_failure(&self, entry_id: i64, error: String) -> TranscriptionJobStatus {
@@ -170,20 +194,24 @@ impl TranscriptionJobManager {
     /// Queues the entry to be transcribed from its recording, unless it
     /// already is.
     fn queue(&self, entry_id: i64, retry: bool) {
-        {
+        let was_idle = {
             let mut jobs = self.lock();
             if jobs.has(entry_id) {
                 return;
             }
+            let was_idle = jobs.is_idle();
             if retry {
                 jobs.retries.push_back(entry_id);
             } else {
                 jobs.files.push_back(entry_id);
             }
             self.sync_job_active(&jobs);
-        }
+            was_idle
+        };
         self.emit(entry_id, TranscriptionJobStatus::Queued);
-        crate::tray::update_tray_menu(&self.app);
+        if was_idle {
+            crate::tray::update_tray_menu(&self.app);
+        }
         self.wake.notify_one();
     }
 
@@ -193,6 +221,9 @@ impl TranscriptionJobManager {
         let (was_queued, idle) = {
             let mut jobs = self.lock();
             let was_queued = jobs.unqueue(entry_id);
+            if was_queued {
+                self.persist_outcome(entry_id, &TranscriptionJobStatus::Cancelled);
+            }
             if let Some(running) = jobs.running.as_ref().filter(|r| r.entry_id == entry_id) {
                 running.cancelled.store(true, Ordering::Release);
             }
@@ -208,7 +239,7 @@ impl TranscriptionJobManager {
                     .maybe_unload_immediately("background transcription");
             }
             crate::tray::update_tray_menu(&self.app);
-            self.emit(entry_id, TranscriptionJobStatus::Finished);
+            self.emit(entry_id, TranscriptionJobStatus::Cancelled);
         }
     }
 
@@ -225,6 +256,15 @@ impl TranscriptionJobManager {
             .emit("transcription-job", TranscriptionJob { entry_id, status })
         {
             error!("Failed to emit transcription job event: {}", e);
+        }
+    }
+
+    fn persist_outcome(&self, entry_id: i64, status: &TranscriptionJobStatus) {
+        let history = self.app.state::<Arc<HistoryManager>>();
+        if history.ensure_disk_jobs_allowed().is_ok() {
+            if let Err(error) = history.record_job_outcome(entry_id, status) {
+                warn!("Could not save job outcome for entry {entry_id}: {error}");
+            }
         }
     }
 
@@ -247,6 +287,7 @@ impl TranscriptionJobManager {
                 jobs.running = Some(Running {
                     entry_id,
                     cancelled: Arc::clone(&cancelled),
+                    percent: 0,
                 });
                 (entry_id, cancelled)
             };
@@ -257,20 +298,6 @@ impl TranscriptionJobManager {
             let result = catch_unwind(AssertUnwindSafe(|| self.run_job(entry_id, &cancelled)))
                 .unwrap_or_else(|payload| Err(crashed(payload.as_ref())));
 
-            let idle = {
-                let mut jobs = self.lock();
-                jobs.running = None;
-                self.sync_job_active(&jobs);
-                jobs.is_idle()
-            };
-            let tm = self.app.state::<Arc<TranscriptionManager>>();
-            if idle {
-                // A dictation under way unloads the model itself when it ends.
-                if !crate::tray::dictation_in_progress(&self.app) {
-                    tm.maybe_unload_immediately("background transcription");
-                }
-                crate::tray::update_tray_menu(&self.app);
-            }
             let status = match result {
                 Err(e) if !cancelled.load(Ordering::Acquire) => {
                     self.report_failure(entry_id, e.to_string())
@@ -288,8 +315,25 @@ impl TranscriptionJobManager {
                     }
                     TranscriptionJobStatus::Finished
                 }
-                _ => TranscriptionJobStatus::Finished,
+                _ => TranscriptionJobStatus::Cancelled,
             };
+            if status != TranscriptionJobStatus::Finished {
+                self.persist_outcome(entry_id, &status);
+            }
+            let idle = {
+                let mut jobs = self.lock();
+                jobs.running = None;
+                self.sync_job_active(&jobs);
+                jobs.is_idle()
+            };
+            let tm = self.app.state::<Arc<TranscriptionManager>>();
+            if idle {
+                // A dictation under way unloads the model itself when it ends.
+                if !crate::tray::dictation_in_progress(&self.app) {
+                    tm.maybe_unload_immediately("background transcription");
+                }
+                crate::tray::update_tray_menu(&self.app);
+            }
             self.emit(entry_id, status);
         }
     }
@@ -300,22 +344,41 @@ impl TranscriptionJobManager {
         let tm = Arc::clone(&self.app.state::<Arc<TranscriptionManager>>());
         let entry = crate::runtime::block_on(hm.get_entry_by_id(entry_id))?
             .ok_or_else(|| anyhow!("History entry {} not found", entry_id))?;
-        let samples = read_wav_samples(hm.get_audio_file_path(&entry.file_name))
-            .map_err(|e| anyhow!("Failed to load audio: {}", e))?;
-        if samples.is_empty() {
-            return Err(anyhow!("Recording has no audio samples"));
-        }
-
         let control = Control {
             manager: self,
             entry_id: entry.id,
             cancelled,
             percent: Cell::new(0),
         };
+        if !control.proceed() {
+            return Ok(JobEnd::Cancelled);
+        }
+        let samples = if entry.audio_pending {
+            let source = hm
+                .import_source(entry.id)?
+                .ok_or_else(|| anyhow!("Import source not found"))?;
+            let Some(samples) = decode_import(&source, || !cancelled.load(Ordering::Acquire))?
+            else {
+                return Ok(JobEnd::Cancelled);
+            };
+            if !control.proceed() {
+                return Ok(JobEnd::Cancelled);
+            }
+            hm.attach_import_audio(&entry, &samples)?;
+            samples
+        } else {
+            read_wav_samples(hm.get_audio_file_path(&entry.file_name))
+                .map_err(|e| anyhow!("Failed to load audio: {}", e))?
+        };
+        if samples.is_empty() {
+            return Err(anyhow!("Recording has no audio samples"));
+        }
+
         let Some(Transcription {
             text,
             language,
             matched_whole_snippet,
+            timed_segments,
             ..
         }) = tm.transcribe_in_chunks(samples, &control)?
         else {
@@ -333,7 +396,8 @@ impl TranscriptionJobManager {
             &text,
             entry.post_process_requested && !matched_whole_snippet,
         ));
-        // Post-processing can take a while; a cancel during it still wins.
+        // Serialize cancel with the final result commit.
+        let _jobs = self.lock();
         if cancelled.load(Ordering::Acquire) {
             return Ok(JobEnd::Cancelled);
         }
@@ -344,11 +408,27 @@ impl TranscriptionJobManager {
             processed.post_processed_text,
             processed.post_process_prompt,
             language,
+            timed_segments,
         )?;
         Ok(JobEnd::Finished {
             post_process_failed,
         })
     }
+}
+
+fn decode_import(path: &Path, proceed: impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
+    // A malformed file may panic the decoder.
+    let samples = catch_unwind(AssertUnwindSafe(|| decode_audio_file_until(path, proceed)))
+        .unwrap_or_else(|payload| {
+            Err(anyhow!(
+                "Failed to read the file: {}",
+                panic_payload_message(payload.as_ref())
+            ))
+        })?;
+    if samples.as_ref().is_some_and(Vec::is_empty) {
+        return Err(anyhow!("The file has no audio"));
+    }
+    Ok(samples)
 }
 
 /// A cancelled job changes no notices.
@@ -373,7 +453,9 @@ impl ChunkControl for Control<'_> {
     fn proceed(&self) -> bool {
         // Dictation goes first: wait out a recording and its transcription.
         loop {
-            if self.cancelled.load(Ordering::Acquire) {
+            if self.cancelled.load(Ordering::Acquire)
+                || crate::settings::get_settings(&self.manager.app).privacy_mode_ram_only
+            {
                 return false;
             }
             if !crate::tray::dictation_in_progress(&self.manager.app) {
@@ -391,6 +473,9 @@ impl ChunkControl for Control<'_> {
         let percent = (done * 100 / total.max(1)).min(100) as u8;
         if self.percent.replace(percent) == percent {
             return;
+        }
+        if let Some(running) = self.manager.lock().running.as_mut() {
+            running.percent = percent;
         }
         self.manager
             .emit(self.entry_id, TranscriptionJobStatus::Running { percent });
