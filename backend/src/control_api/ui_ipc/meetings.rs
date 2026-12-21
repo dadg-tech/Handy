@@ -506,9 +506,17 @@ struct Import {
     path: PathBuf,
     title: String,
     capture_id: String,
+    #[serde(default)]
+    allow_http_upload: bool,
 }
 
 async fn import(app: &Backend, path: PathBuf, args: Import) -> Result<Value, ApiError> {
+    if !args.allow_http_upload {
+        return Err(ApiError(
+            409,
+            "Confirm possible HTTP audio upload before saving the meeting.".into(),
+        ));
+    }
     ensure_writable(app)?;
     let title = args.title.trim().to_owned();
     if !args.path.is_absolute()
@@ -540,18 +548,24 @@ async fn import(app: &Backend, path: PathBuf, args: Import) -> Result<Value, Api
         {
             return Ok(id);
         }
-        let jobs = app.state::<Arc<TranscriptionJobManager>>();
-        let entry = jobs.transcribe_file(args.path)?;
+        let samples = read_wav_samples(&args.path)?;
+        ensure!(!samples.is_empty(), "Meeting recording has no audio");
         let history = history(&app);
+        let entry = history.save_file_entry(
+            format!("handy-meeting-{}.wav", super::super::random_hex::<16>()?),
+            format!("Meeting-{}.wav", args.capture_id),
+            &samples,
+        )?;
         let saved = with_disk_job_settings(|| {
             history.ensure_disk_jobs_allowed()?;
             add_meeting(&mut conn, entry.id, &title, &args.capture_id)
         });
         if let Err(error) = saved {
-            jobs.cancel(entry.id);
             crate::runtime::block_on(history.delete_entry(entry.id))?;
             return Err(error);
         }
+        app.state::<Arc<TranscriptionJobManager>>()
+            .queue_saved_file(entry.id);
         crate::events::publish_history_changed(&app);
         Ok(entry.id)
     })
@@ -691,6 +705,33 @@ async fn save_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn import_requires_explicit_upload_consent_before_accessing_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let app = Backend::new();
+        let capture_id = "00000000-0000-0000-0000-000000000000";
+        let mut body = json!({
+            "path": dir.path().join(format!("Meeting-{capture_id}.wav")),
+            "title": "Private meeting",
+            "capture_id": capture_id,
+        });
+        for consent in [None, Some(false)] {
+            if let Some(consent) = consent {
+                body["allow_http_upload"] = json!(consent);
+            }
+            let error = import(
+                &app,
+                path.clone(),
+                serde_json::from_value(body.clone()).unwrap(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0, 409);
+            assert!(!path.exists());
+        }
+    }
 
     #[test]
     fn speaker_offsets_are_sorted_clamped_and_support_overlap() {

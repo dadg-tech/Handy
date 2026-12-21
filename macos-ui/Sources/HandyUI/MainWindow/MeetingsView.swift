@@ -28,16 +28,20 @@ struct MeetingsView: View {
             }
         }
         .frame(minWidth: 690, idealWidth: 790, minHeight: 510, idealHeight: 610)
-        .interactiveDismissDisabled(model.isBusy)
-        .task { await model.observe(client: client) { t("Meeting recording") } }
+        .interactiveDismissDisabled(model.blocksDismissal)
+        .task { await model.observe(client: client) }
         .task(id: model.query) { await model.refreshList(client: client) }
         .task(id: model.selectedID) { await model.refreshDetail(client: client) }
         .onDisappear {
             model.stopPlayback()
-            if model.isBusy { Task { await model.discard() } }
+            model.releaseCapture()
         }
-        .confirmationDialog(t("Discard the recording?"), isPresented: $model.confirmDiscard) {
-            Button(t("Discard Recording"), role: .destructive) { Task { await model.discard() } }
+        .confirmationDialog(t("Save meeting recording?"), isPresented: $model.confirmSave, titleVisibility: .visible) {
+            Button(t("Save and Transcribe")) {
+                Task { await model.save(client: client, defaultTitle: t("Meeting recording")) }
+            }
+        } message: {
+            Text(t("Handy will save the recording and queue it for transcription. If HTTP transcription is enabled when processing starts, Handy may send the audio to the configured server. The server may retain audio it receives."))
         }
     }
 
@@ -48,7 +52,7 @@ struct MeetingsView: View {
                 Spacer()
                 Button(t("Done")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                    .disabled(model.isBusy)
+                    .disabled(model.blocksDismissal)
             }
             if model.configuration?.ramOnly == true {
                 Text(t("Meeting recording is unavailable in RAM-only mode."))
@@ -66,36 +70,49 @@ struct MeetingsView: View {
                 case .starting:
                     ProgressView().controlSize(.small)
                     Text(t("Starting recording…"))
-                    Button(t("Cancel")) { Task { await model.discard() } }
+                    Button(t("Cancel")) { model.discard() }
                 case .recording(let date):
                     Label(t("Recording microphone and system audio"), systemImage: "record.circle.fill")
                         .foregroundStyle(.red)
                     Text(date, style: .timer).monospacedDigit()
-                    Button(t("Stop & Save"), systemImage: "stop.fill") {
-                        Task { await model.stop(client: client, defaultTitle: t("Meeting recording")) }
+                    Button(t("Stop Recording"), systemImage: "stop.fill") {
+                        Task { await model.stop() }
                     }
                     .buttonStyle(.borderedProminent)
                     Button(t("Discard Recording")) { model.confirmDiscard = true }
-                case .stopping, .saving:
+                case .stopping:
                     ProgressView().controlSize(.small)
-                    Text(t("Saving recording…"))
+                    Text(t("Stopping recording…"))
                     Button(t("Discard Recording")) { model.confirmDiscard = true }
+                case .preparing:
+                    ProgressView().controlSize(.small)
+                    Text(t("Preparing recording…"))
+                    Button(t("Discard Recording")) { model.confirmDiscard = true }
+                case .committing:
+                    ProgressView().controlSize(.small)
+                    Text(t("Saving and queuing transcription…"))
                 case .ready:
-                    Button(t("Retry Saving Recording")) {
-                        Task { await model.save(client: client, defaultTitle: t("Meeting recording")) }
-                    }
-                    .buttonStyle(.borderedProminent)
+                    Button(t("Save Recording")) { model.confirmSave = true }
+                        .buttonStyle(.borderedProminent)
                     Button(t("Discard Recording")) { model.confirmDiscard = true }
+                case .saveUnconfirmed:
+                    Button(t("Retry Saving Recording")) { model.confirmSave = true }
+                        .buttonStyle(.borderedProminent)
                 }
             }
             if case .idle = model.captureState, model.configuration?.ramOnly == false {
                 Text(t("Records the microphone and system audio for up to one hour. The selected transcription model processes the recording."))
                     .font(.caption).foregroundStyle(.secondary)
-                Text(t("With HTTP transcription enabled, Handy uploads meeting audio and imported files, including watched folders."))
+            }
+            if case .saveUnconfirmed = model.captureState {
+                Text(t("Handy could not confirm the save. If the save succeeded, the server may already have received the audio."))
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(14)
+        .confirmationDialog(t("Discard the recording?"), isPresented: $model.confirmDiscard) {
+            Button(t("Discard Recording"), role: .destructive) { model.discard() }
+        }
     }
 
     private var library: some View {

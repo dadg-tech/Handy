@@ -4,6 +4,87 @@ import Testing
 
 @Suite("Meeting capture and analysis")
 struct MeetingCaptureTests {
+    @MainActor
+    @Test func discardBeforeSubmissionPreventsImport() async {
+        let model = readyMeeting()
+        let id = await model.save(defaultTitle: "Planning", ramOnly: {
+            model.discard()
+            return false
+        }, submit: { _ in
+            Issue.record("Discarded audio reached the import request")
+            return 42
+        })
+        #expect(id == nil)
+        #expect(!model.isBusy)
+    }
+
+    @MainActor
+    @Test func ramOnlyModePreventsSubmission() async {
+        let model = readyMeeting()
+        let id = await model.save(defaultTitle: "Planning", ramOnly: { true }, submit: { _ in
+            Issue.record("RAM-only mode allowed the import request")
+            return 42
+        })
+        #expect(id == nil)
+        #expect(!model.isBusy)
+    }
+
+    @MainActor
+    @Test func discardAndDismissalCannotUndoSubmittedSave() async {
+        let model = readyMeeting()
+        let id = await model.save(defaultTitle: "Planning", ramOnly: { false }, submit: { request in
+            #expect(request.allow_http_upload)
+            #expect(FileManager.default.fileExists(atPath: request.path))
+            model.discard()
+            model.releaseCapture()
+            #expect(model.blocksDismissal)
+            return 42
+        })
+        #expect(id == 42)
+        #expect(model.selectedID == 42)
+        #expect(!model.isBusy)
+    }
+
+    @MainActor
+    @Test func failedSubmissionKeepsCaptureIDForRetryAndAllowsDismissal() async {
+        let model = readyMeeting()
+        var captureID: String?
+        let id = await model.save(defaultTitle: "Planning", ramOnly: { false }, submit: { request in
+            captureID = request.capture_id
+            throw URLError(.networkConnectionLost)
+        })
+        #expect(id == nil)
+        #expect(model.isBusy)
+        #expect(!model.blocksDismissal)
+        model.discard()
+        let retried = await model.save(defaultTitle: "Planning", ramOnly: { false }, submit: { request in
+            #expect(request.capture_id == captureID)
+            return 42
+        })
+        #expect(retried == 42)
+        #expect(!model.isBusy)
+    }
+
+    @MainActor
+    @Test func dismissalDuringFailedSubmissionReleasesRecording() async {
+        let model = readyMeeting()
+        let id = await model.save(defaultTitle: "Planning", ramOnly: { false }, submit: { _ in
+            model.releaseCapture()
+            throw URLError(.networkConnectionLost)
+        })
+        #expect(id == nil)
+        #expect(!model.isBusy)
+    }
+
+    @MainActor
+    private func readyMeeting() -> MeetingsModel {
+        let model = MeetingsModel()
+        var mic = MeetingAudioTrack()
+        mic.append([100, 200], at: 0)
+        model.captureState = .ready(MeetingRecording(microphone: mic, systemAudio: MeetingAudioTrack()))
+        return model
+    }
+
     @Test func testTracksMixOnSharedClockAndKeepGaps() throws {
         var mic = MeetingAudioTrack()
         var system = MeetingAudioTrack()

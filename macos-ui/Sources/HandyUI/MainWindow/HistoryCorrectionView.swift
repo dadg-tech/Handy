@@ -14,7 +14,12 @@ struct HistoryCorrectionView: View {
     @ViewState private var error: String?
 
     let entry: HistoryEntry
+    let model: MainWindowModel
     let client: ControlApiClient
+
+    private var canLearn: Bool {
+        entry.canLearnCorrection(ramOnly: model.settings?.privacyModeRamOnly == true)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -63,6 +68,10 @@ struct HistoryCorrectionView: View {
                 }
             }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if !canLearn {
+                Text(t("Corrections cannot be learned from History in RAM-only mode."))
+                    .foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button(t("Cancel")) { dismiss() }
@@ -70,7 +79,7 @@ struct HistoryCorrectionView: View {
                     .disabled(busy)
                 Button(t("Confirm Correction")) { confirm() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(busy || !valid(mistaken) || !valid(corrected) || trimmed(mistaken) == trimmed(corrected))
+                    .disabled(!canLearn || busy || !valid(mistaken) || !valid(corrected) || trimmed(mistaken) == trimmed(corrected))
             }
         }
         .padding(20)
@@ -101,6 +110,7 @@ struct HistoryCorrectionView: View {
     }
 
     private func confirm() {
+        guard canLearn else { return }
         busy = true
         error = nil
         let request = (trimmed(mistaken), trimmed(corrected), target, project)

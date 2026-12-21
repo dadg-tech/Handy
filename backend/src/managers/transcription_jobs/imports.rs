@@ -10,6 +10,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::audio_toolkit::audio::hash_watched_audio_file;
+use crate::managers::history::WatchedImport;
+
 const WATCH_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Default, Serialize)]
@@ -155,13 +158,14 @@ impl StableFiles {
         let mut queued = false;
         for (path, result) in folder_files(folder) {
             let Ok(metadata) = result else { continue };
-            let revision = fingerprint(&metadata);
+            let fingerprint = fingerprint(&metadata);
+            let revision = watch_revision(&metadata, &fingerprint);
             if !current.insert(revision.clone()) {
                 continue;
             }
-            // A file must have the same identity and size/mtime on consecutive scans.
+            // A file must have the same revision on consecutive scans.
             if self.previous.contains(&revision) && !self.handled.contains(&revision) {
-                match manager.import_entry(&path, Some((folder, &revision))) {
+                match queue_watched_file(manager, &path, folder, &fingerprint, &revision) {
                     Ok(imported) => {
                         self.handled.insert(revision);
                         queued |= imported;
@@ -178,6 +182,28 @@ impl StableFiles {
     }
 }
 
+fn queue_watched_file(
+    manager: &TranscriptionJobManager,
+    path: &Path,
+    folder: &Path,
+    fingerprint: &str,
+    metadata_revision: &str,
+) -> Result<bool> {
+    let history = manager.app.state::<Arc<HistoryManager>>();
+    if history.watched_import_exists(fingerprint)? {
+        return Ok(false);
+    }
+    let revision = bind_watch_revision(path, metadata_revision)?;
+    manager.import_entry(
+        path,
+        Some(WatchedImport {
+            folder,
+            fingerprint,
+            revision: &revision,
+        }),
+    )
+}
+
 fn fingerprint(metadata: &Metadata) -> String {
     format!(
         "{}:{}:{}:{}:{}",
@@ -187,6 +213,29 @@ fn fingerprint(metadata: &Metadata) -> String {
         metadata.mtime(),
         metadata.mtime_nsec(),
     )
+}
+
+fn bind_watch_revision(path: &Path, metadata_revision: &str) -> Result<String> {
+    let hash = hash_watched_audio_file(path, |metadata| {
+        verify_watch_revision(metadata, metadata_revision)
+    })?;
+    Ok(format!("{metadata_revision}:{hash}"))
+}
+
+fn watch_revision(metadata: &Metadata, fingerprint: &str) -> String {
+    format!(
+        "{fingerprint}:{}:{}",
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+
+pub(super) fn verify_watch_revision(metadata: &Metadata, expected: &str) -> Result<()> {
+    anyhow::ensure!(
+        watch_revision(metadata, &fingerprint(metadata)) == expected,
+        "Watched import source changed"
+    );
+    Ok(())
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf> {
@@ -268,6 +317,7 @@ fn is_media(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -300,5 +350,85 @@ mod tests {
             original,
             fingerprint(&fs::metadata(root.join("mixed.MP4")).unwrap())
         );
+    }
+
+    fn write_watched_audio(path: &Path) -> String {
+        crate::audio_toolkit::save_wav_file(path, &[0.25; 16_000]).unwrap();
+        let metadata = fs::metadata(path).unwrap();
+        bind_watch_revision(path, &watch_revision(&metadata, &fingerprint(&metadata))).unwrap()
+    }
+
+    #[test]
+    fn watched_decode_rejects_a_substituted_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("recording.wav");
+        let revision = write_watched_audio(&path);
+        let samples = super::super::decode_import(&path, Some(&revision), || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(samples.len(), 16_000);
+
+        fs::rename(&path, root.join("original.wav")).unwrap();
+        write_watched_audio(&path);
+        assert!(super::super::decode_import(&path, Some(&revision), || true).is_err());
+    }
+
+    #[test]
+    fn watched_decode_refuses_file_and_parent_symlinks_even_to_the_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("real");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("recording.wav");
+        let revision = write_watched_audio(&path);
+        let alias = root.join("alias.wav");
+        symlink(&path, &alias).unwrap();
+        let alias_folder = root.join("alias-folder");
+        symlink(&folder, &alias_folder).unwrap();
+        for link in [alias, alias_folder.join("recording.wav")] {
+            assert!(super::super::decode_import(&link, None, || true).is_ok());
+            assert!(super::super::decode_import(&link, Some(&revision), || true).is_err());
+        }
+    }
+
+    #[test]
+    fn watched_decode_discards_samples_when_the_open_file_changes() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("recording.wav");
+        let revision = write_watched_audio(&path);
+        let before = fs::metadata(&path).unwrap();
+        let checks = Cell::new(0);
+        let decode = super::super::decode_import(&path, Some(&revision), || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.seek(SeekFrom::End(-2)).unwrap();
+                file.write_all(&[42, 0]).unwrap();
+                file.set_modified(before.modified().unwrap()).unwrap();
+            }
+            true
+        });
+        assert!(checks.get() >= 2);
+        assert_eq!(
+            fingerprint(&fs::metadata(&path).unwrap()),
+            fingerprint(&before)
+        );
+        assert!(decode.is_err());
+    }
+
+    #[test]
+    fn watched_decode_rejects_different_bytes_with_matching_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("recording.wav");
+        let original = write_watched_audio(&path);
+        crate::audio_toolkit::save_wav_file(&path, &[0.5; 16_000]).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let (_, original_hash) = original.rsplit_once(':').unwrap();
+        let current_metadata = watch_revision(&metadata, &fingerprint(&metadata));
+        let revision = format!("{current_metadata}:{original_hash}");
+        assert!(super::super::decode_import(&path, Some(&revision), || true).is_err());
     }
 }

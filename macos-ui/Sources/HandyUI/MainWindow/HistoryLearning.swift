@@ -1,5 +1,11 @@
 import Foundation
 
+extension HistoryEntry {
+    func canLearnCorrection(ramOnly: Bool) -> Bool {
+        id > 0 && !ramOnly && !displayText.isEmpty
+    }
+}
+
 enum HistoryLearningTarget: String, CaseIterable, Encodable, Decodable, Identifiable {
     case observation
     case dictionary

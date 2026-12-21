@@ -48,6 +48,8 @@ const ADDED_COLUMNS: &[&str] = &[
     "timed_segments",
     "import_path",
     "job_outcome",
+    "watch_folder",
+    "watch_revision",
 ];
 
 /// Every column a [`HistoryEntry`] is read from.
@@ -106,6 +108,17 @@ pub struct HistoryManager {
     recordings_dir: PathBuf,
     db_path: PathBuf,
     ram: Mutex<RamHistory>,
+}
+
+pub(super) struct WatchedImport<'a> {
+    pub folder: &'a Path,
+    pub fingerprint: &'a str,
+    pub revision: &'a str,
+}
+
+pub(super) struct ImportSource {
+    pub path: PathBuf,
+    pub watch_revision: Option<String>,
 }
 
 #[derive(Default)]
@@ -224,9 +237,11 @@ impl HistoryManager {
 
         // Not a migration: a higher user_version makes released builds refuse
         // the database, while an extra nullable column is invisible to them.
+        let tx = conn.transaction()?;
+        let needs_watch_provenance = !Self::has_column(&tx, "watch_revision")?;
         for column in ADDED_COLUMNS {
-            if !Self::has_column(conn, column)? {
-                conn.execute(
+            if !Self::has_column(&tx, column)? {
+                tx.execute(
                     &format!("ALTER TABLE transcription_history ADD COLUMN {column} TEXT"),
                     [],
                 )?;
@@ -234,7 +249,7 @@ impl HistoryManager {
             }
         }
 
-        conn.execute_batch(
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS history_retention_idx
                 ON transcription_history (timestamp DESC, id DESC)
                 WHERE saved = 0 AND source_name IS NULL;
@@ -243,7 +258,17 @@ impl HistoryManager {
              CREATE TABLE IF NOT EXISTS history_watched_folders (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS history_watched_imports (fingerprint TEXT PRIMARY KEY);",
         )?;
-
+        if needs_watch_provenance {
+            // Older databases recorded fingerprints without linking them to entries.
+            // Pending paths in those databases need a new, explicit import.
+            tx.execute(
+                "UPDATE transcription_history SET watch_revision = ''
+                 WHERE import_path IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM history_watched_imports)",
+                [],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -462,22 +487,22 @@ impl HistoryManager {
     pub(super) fn queue_file_entry(
         &self,
         source: &Path,
-        watched: Option<(&Path, &str)>,
+        watched: Option<WatchedImport<'_>>,
     ) -> Result<Option<HistoryEntry>> {
         crate::settings::with_disk_job_settings(|| {
             self.ensure_disk_jobs_allowed()?;
             let mut conn = self.get_connection()?;
             let tx = conn.transaction()?;
-            if let Some((folder, fingerprint)) = watched {
+            if let Some(watched) = &watched {
                 let active = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM history_watched_folders WHERE path = ?1)",
-                    [folder.to_string_lossy()],
+                    [watched.folder.to_string_lossy()],
                     |row| row.get::<_, bool>(0),
                 )?;
                 if !active
                     || tx.execute(
                         "INSERT OR IGNORE INTO history_watched_imports (fingerprint) VALUES (?1)",
-                        [fingerprint],
+                        [watched.fingerprint],
                     )? == 0
                 {
                     return Ok(None);
@@ -517,24 +542,86 @@ impl HistoryManager {
                 ),
                 None,
             )?;
+            if let Some(watched) = watched {
+                tx.execute(
+                    "UPDATE transcription_history SET watch_folder = ?1, watch_revision = ?2
+                     WHERE id = ?3",
+                    params![watched.folder.to_string_lossy(), watched.revision, entry.id],
+                )?;
+            }
             tx.commit()?;
             Ok(Some(entry))
         })
     }
 
-    pub(super) fn import_source(&self, id: i64) -> Result<Option<PathBuf>> {
-        let source: Option<String> = self.get_connection()?.query_row(
-            "SELECT import_path FROM transcription_history WHERE id = ?1",
+    pub(super) fn import_source(&self, id: i64) -> Result<ImportSource> {
+        let source = self.get_connection()?.query_row(
+            "SELECT import_path, watch_revision FROM transcription_history WHERE id = ?1",
             [id],
-            |row| row.get(0),
+            |row| {
+                Ok(ImportSource {
+                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    watch_revision: row.get(1)?,
+                })
+            },
         )?;
-        Ok(source.map(PathBuf::from))
+        if source.watch_revision.as_deref() == Some("") {
+            return Err(anyhow!(
+                "Import source could not be verified. Import the file again."
+            ));
+        }
+        Ok(source)
+    }
+
+    pub(super) fn watched_import_exists(&self, fingerprint: &str) -> Result<bool> {
+        Ok(self.get_connection()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history_watched_imports WHERE fingerprint = ?1)",
+            [fingerprint],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn recover_watched_jobs(&self) -> Result<VecDeque<i64>> {
+        crate::settings::with_disk_job_settings(|| {
+            if self.ensure_disk_jobs_allowed().is_err() {
+                return Ok(VecDeque::new());
+            }
+            Self::unfinished_watched_jobs(&self.get_connection()?)
+        })
+    }
+
+    fn unfinished_watched_jobs(conn: &Connection) -> Result<VecDeque<i64>> {
+        let mut stmt = conn.prepare(
+            "SELECT h.id FROM transcription_history h
+             JOIN history_watched_folders w ON w.path = h.watch_folder
+             WHERE h.job_outcome IS NULL AND h.transcription_text = ''
+             ORDER BY h.id",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn ensure_job_watch_enabled(&self, id: i64) -> Result<()> {
+        Self::check_job_watch(&self.get_connection()?, id)
+    }
+
+    fn check_job_watch(conn: &Connection, id: i64) -> Result<()> {
+        let enabled = conn.query_row(
+            "SELECT watch_folder IS NULL OR EXISTS (
+                SELECT 1 FROM history_watched_folders WHERE path = watch_folder
+             ) FROM transcription_history WHERE id = ?1",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        anyhow::ensure!(enabled, "The import's watch folder is disabled");
+        Ok(())
     }
 
     pub(super) fn attach_import_audio(&self, entry: &HistoryEntry, samples: &[f32]) -> Result<()> {
         crate::settings::with_disk_job_settings(|| {
             self.ensure_disk_jobs_allowed()?;
             let conn = self.get_connection()?;
+            Self::check_job_watch(&conn, entry.id)?;
             let recording = self.get_audio_file_path(&entry.file_name);
             Self::write_file_audio(&recording, samples)?;
             match conn.execute(
@@ -569,12 +656,14 @@ impl HistoryManager {
         &self,
         id: i64,
         status: &TranscriptionJobStatus,
+        only_recoverable_watch: bool,
     ) -> Result<()> {
         crate::settings::with_disk_job_settings(|| -> Result<()> {
             self.ensure_disk_jobs_allowed()?;
             self.get_connection()?.execute(
-                "UPDATE transcription_history SET job_outcome = ?1 WHERE id = ?2",
-                params![serde_json::to_string(status)?, id],
+                "UPDATE transcription_history SET job_outcome = ?1
+                 WHERE id = ?2 AND (NOT ?3 OR (watch_folder IS NOT NULL AND job_outcome IS NULL))",
+                params![serde_json::to_string(status)?, id, only_recoverable_watch],
             )?;
             Ok(())
         })?;
@@ -698,6 +787,7 @@ impl HistoryManager {
             self.ensure_disk_jobs_allowed()?;
             let (language, language_source) = split_language(language);
             let conn = self.get_connection()?;
+            Self::check_job_watch(&conn, id)?;
             let updated = conn.execute(
                 "UPDATE transcription_history
                  SET transcription_text = ?1,
@@ -706,7 +796,9 @@ impl HistoryManager {
                      language = ?4,
                      language_source = ?5,
                      timed_segments = ?6,
-                     job_outcome = NULL
+                     job_outcome = NULL,
+                     watch_folder = NULL,
+                     watch_revision = NULL
                  WHERE id = ?7",
                 params![
                     transcription_text,
@@ -1310,6 +1402,114 @@ mod tests {
         // Opening it again changes nothing.
         HistoryManager::apply_migrations(&mut conn).expect("migrate again");
         assert_eq!(user_version(&conn), MIGRATIONS.len() as i32);
+    }
+
+    fn history_for_recovery(path: &Path, privacy_mode_ram_only: bool) -> HistoryManager {
+        let history = HistoryManager {
+            app_handle: crate::settings::backend_with_settings(crate::settings::AppSettings {
+                privacy_mode_ram_only,
+                ..crate::settings::AppSettings::default()
+            }),
+            recordings_dir: path.join("recordings"),
+            db_path: path.join("history.db"),
+            ram: Mutex::default(),
+        };
+        fs::create_dir_all(&history.recordings_dir).unwrap();
+        history.init_database().unwrap();
+        history
+    }
+
+    #[test]
+    fn watched_recovery_resumes_unfinished_entries_and_preserves_terminal_outcomes() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = history_for_recovery(temp.path(), false);
+        let enabled = temp.path().join("incoming");
+        let disabled = temp.path().join("disabled");
+        history.set_watched_folder(&enabled, true).unwrap();
+        history.set_watched_folder(&disabled, true).unwrap();
+        let queue = |folder: &Path, name: &str| {
+            history
+                .queue_file_entry(
+                    &folder.join(format!("{name}.wav")),
+                    Some(WatchedImport {
+                        folder,
+                        fingerprint: name,
+                        revision: "original revision",
+                    }),
+                )
+                .unwrap()
+        };
+        let queued = queue(&enabled, "queued").unwrap();
+        let interrupted = queue(&enabled, "interrupted").unwrap();
+        history.attach_import_audio(&interrupted, &[0.25]).unwrap();
+        let completed = queue(&enabled, "completed").unwrap();
+        history.attach_import_audio(&completed, &[0.25]).unwrap();
+        history
+            .update_transcription(completed.id, "finished".into(), None, None, None, None)
+            .unwrap();
+        assert!(queue(&enabled, "completed").is_none());
+        let cancelled = queue(&enabled, "cancelled").unwrap();
+        history
+            .record_job_outcome(cancelled.id, &TranscriptionJobStatus::Cancelled, true)
+            .unwrap();
+        let failed = queue(&enabled, "failed").unwrap();
+        history
+            .record_job_outcome(
+                failed.id,
+                &TranscriptionJobStatus::Failed {
+                    error: "No audio".into(),
+                },
+                false,
+            )
+            .unwrap();
+        let unwatched = queue(&disabled, "unwatched").unwrap();
+        history.set_watched_folder(&disabled, false).unwrap();
+        assert!(history.ensure_job_watch_enabled(unwatched.id).is_err());
+        history
+            .queue_file_entry(&enabled.join("manual.wav"), None)
+            .unwrap();
+        drop(history);
+
+        let restarted = history_for_recovery(temp.path(), false);
+        let expected = VecDeque::from([queued.id, interrupted.id]);
+        assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
+        assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
+        assert_eq!(
+            restarted
+                .import_source(queued.id)
+                .unwrap()
+                .watch_revision
+                .as_deref(),
+            Some("original revision")
+        );
+        assert!(restarted
+            .get_audio_file_path(&interrupted.file_name)
+            .is_file());
+        let private = history_for_recovery(temp.path(), true);
+        assert!(private.recover_watched_jobs().unwrap().is_empty());
+        assert_eq!(restarted.recover_watched_jobs().unwrap(), expected);
+    }
+
+    #[test]
+    fn legacy_pending_imports_without_watch_provenance_require_a_new_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = history_for_recovery(temp.path(), false);
+        let source = temp.path().join("legacy.wav");
+        let legacy = history.queue_file_entry(&source, None).unwrap().unwrap();
+        let conn = history.get_connection().unwrap();
+        conn.execute_batch(
+            "ALTER TABLE transcription_history DROP COLUMN watch_revision;
+             INSERT INTO history_watched_imports VALUES ('legacy-fingerprint');",
+        )
+        .unwrap();
+        drop(conn);
+        drop(history);
+
+        let restarted = history_for_recovery(temp.path(), false);
+        assert!(restarted.recover_watched_jobs().unwrap().is_empty());
+        assert!(restarted.import_source(legacy.id).is_err());
+        let manual = restarted.queue_file_entry(&source, None).unwrap().unwrap();
+        assert_eq!(restarted.import_source(manual.id).unwrap().path, source);
     }
 
     #[test]

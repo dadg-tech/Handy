@@ -11,6 +11,14 @@ struct HistoryLearningTests {
         language: "en", languageSource: nil
     )
 
+    @Test func learningIsDisabledForRamHistoryAndWhileRamOnlyIsActive() {
+        #expect(entry.canLearnCorrection(ramOnly: false))
+        #expect(!entry.canLearnCorrection(ramOnly: true))
+        var privateEntry = entry
+        privateEntry.id = -1
+        #expect(!privateEntry.canLearnCorrection(ramOnly: false))
+    }
+
     @Test func suggestionsUseDistinctEarlierConfirmationsAndScope() {
         func record(_ id: Int64, _ phrase: String, _ project: String? = nil) -> HistoryLearnedCorrection {
             HistoryLearnedCorrection(

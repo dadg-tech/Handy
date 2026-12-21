@@ -93,11 +93,19 @@ struct MeetingConfiguration: Decodable, Sendable {
 
 let meetingsPath = "/v1/ui/meetings"
 
+struct MeetingImportRequest: Encodable {
+    let path: String
+    let title: String
+    let capture_id: String
+    let allow_http_upload = true
+}
+
 @MainActor
 @Observable
 final class MeetingsModel {
     enum CaptureState {
-        case idle, starting, recording(Date), stopping, ready(MeetingRecording), saving
+        case idle, starting, recording(Date), stopping, ready(MeetingRecording)
+        case preparing, committing, saveUnconfirmed(MeetingRecording)
     }
 
     var captureState: CaptureState = .idle
@@ -106,6 +114,10 @@ final class MeetingsModel {
         case .idle: false
         default: true
         }
+    }
+    var blocksDismissal: Bool {
+        if case .saveUnconfirmed = captureState { return false }
+        return isBusy
     }
 
     var items: [MeetingListItem] = []
@@ -119,10 +131,12 @@ final class MeetingsModel {
     var confirmNotes = false
     var confirmDelete = false
     var confirmDiscard = false
+    var confirmSave = false
     var pendingNotesProvider: MeetingConfiguration.Provider?
     private var capture: MeetingCapture?
     private var captureID = UUID()
     private var discardRequested = false
+    private var releaseOnFailure = false
     private var player: AVAudioPlayer?
     private var operation: Task<URL, Error>?
 
@@ -164,24 +178,31 @@ final class MeetingsModel {
         nameDrafts = [:]
     }
 
-    func observe(client: ControlApiClient, defaultTitle: @escaping @MainActor () -> String) async {
+    func observe(client: ControlApiClient) async {
         while !Task.isCancelled {
             do {
                 let latest: MeetingConfiguration = try await client.get("\(meetingsPath)/configuration")
                 guard !Task.isCancelled else { return }
                 configuration = latest
                 if latest.ramOnly && isBusy {
-                    await discard()
-                    error = "Meeting recording is unavailable in RAM-only mode."
+                    releaseCapture()
+                    switch captureState {
+                    case .committing: break
+                    default:
+                        error = "Meeting recording is unavailable in RAM-only mode."
+                    }
                 }
                 if case .recording(let date) = captureState,
                    Date().timeIntervalSince(date) >= Double(MeetingAudioTrack.maximumSeconds) {
-                    await stop(client: client, defaultTitle: defaultTitle())
+                    await stop()
                 }
                 await refreshDetail(client: client)
             } catch {
                 if !Task.isCancelled, isBusy {
-                    await discard()
+                    switch captureState {
+                    case .starting, .recording, .stopping: discard()
+                    default: break
+                    }
                     self.error = MainWindowModel.errorMessage(error)
                 }
             }
@@ -207,7 +228,7 @@ final class MeetingsModel {
                     guard let self else { return }
                     switch self.captureState {
                     case .starting, .recording:
-                        await self.discard()
+                        self.discard()
                         self.error = "Meeting recording was interrupted."
                     default: break
                     }
@@ -230,7 +251,7 @@ final class MeetingsModel {
         }
     }
 
-    func stop(client: ControlApiClient, defaultTitle: String) async {
+    func stop() async {
         guard case .recording = captureState else { return }
         captureState = .stopping
         let capture = self.capture
@@ -242,73 +263,122 @@ final class MeetingsModel {
             }
             if discardRequested { captureState = .idle; return }
             captureState = .ready(recording)
-            await save(client: client, defaultTitle: defaultTitle)
         } catch {
             captureState = .idle
             if !discardRequested { self.error = MainWindowModel.errorMessage(error) }
         }
     }
 
-    func discard() async {
-        discardRequested = true
-        operation?.cancel()
+    func discard() {
         switch captureState {
         case .recording:
+            discardRequested = true
             captureState = .stopping
             let capture = self.capture
             self.capture = nil
-            _ = try? await capture?.stop(discard: true)
-            captureState = .idle
+            Task {
+                _ = try? await capture?.stop(discard: true)
+                captureState = .idle
+            }
+        case .starting, .stopping, .preparing:
+            discardRequested = true
+            operation?.cancel()
         case .ready:
+            confirmSave = false
             captureState = .idle
         default:
             break
         }
     }
 
+    func releaseCapture() {
+        confirmSave = false
+        confirmDiscard = false
+        switch captureState {
+        case .committing:
+            releaseOnFailure = true
+            operation?.cancel()
+        case .saveUnconfirmed:
+            captureState = .idle
+        default:
+            discard()
+        }
+    }
+
     func save(client: ControlApiClient, defaultTitle: String) async {
-        guard case .ready(let recording) = captureState else { return }
-        captureState = .saving
+        struct ImportResponse: Decodable { let history_id: Int64 }
+        let id = await save(defaultTitle: defaultTitle, ramOnly: {
+            let config: MeetingConfiguration = try await client.get("\(meetingsPath)/configuration")
+            configuration = config
+            return config.ramOnly
+        }, submit: { request in
+            let response: ImportResponse = try await client.post("\(meetingsPath)/import", body: request)
+            return response.history_id
+        })
+        guard id != nil else { return }
+        await refreshList(client: client)
+        await refreshDetail(client: client)
+    }
+
+    func save(
+        defaultTitle: String,
+        ramOnly: () async throws -> Bool,
+        submit: (MeetingImportRequest) async throws -> Int64
+    ) async -> Int64? {
+        let recording: MeetingRecording
+        var mayHaveSubmitted: Bool
+        switch captureState {
+        case .ready(let pending):
+            recording = pending
+            mayHaveSubmitted = false
+            captureState = .preparing
+        case .saveUnconfirmed(let pending):
+            recording = pending
+            mayHaveSubmitted = true
+            captureState = .committing
+        default:
+            return nil
+        }
         error = nil
+        releaseOnFailure = false
         let captureID = self.captureID
         do {
-            let config: MeetingConfiguration = try await client.get("\(meetingsPath)/configuration")
-            guard !config.ramOnly, !discardRequested else {
+            let privateMode = try await ramOnly()
+            guard !privateMode, !discardRequested, !releaseOnFailure else {
                 captureState = .idle
-                if config.ramOnly { error = "Meeting recording is unavailable in RAM-only mode." }
-                return
+                if privateMode { error = "Meeting recording is unavailable in RAM-only mode." }
+                return nil
             }
             let export = Task.detached(priority: .userInitiated) { try recording.writeWAV(id: captureID) }
             operation = export
             defer { operation = nil }
             let path = try await export.value
             defer { try? FileManager.default.removeItem(at: path.deletingLastPathComponent()) }
-            guard !discardRequested else { captureState = .idle; return }
-            struct ImportRequest: Encodable {
-                let path: String
-                let title: String
-                let capture_id: String
+            guard !discardRequested, !releaseOnFailure else {
+                captureState = .idle
+                return nil
             }
-            struct ImportResponse: Decodable { let history_id: Int64 }
             let title = self.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let response: ImportResponse = try await client.post("\(meetingsPath)/import", body: ImportRequest(
+            confirmDiscard = false
+            captureState = .committing
+            mayHaveSubmitted = true
+            let id = try await submit(MeetingImportRequest(
                 path: path.path, title: title.isEmpty ? defaultTitle : String(title.prefix(200)),
                 capture_id: captureID.uuidString
             ))
-            if discardRequested {
-                let _: OkResponse = try await client.delete("\(meetingsPath)/\(response.history_id)")
-                captureState = .idle
-                return
-            }
             self.title = ""
             captureState = .idle
             query = ""
-            select(response.history_id)
-            await refreshList(client: client)
-            await refreshDetail(client: client)
+            select(id)
+            return id
         } catch {
-            captureState = discardRequested ? .idle : .ready(recording)
+            if discardRequested || releaseOnFailure {
+                captureState = .idle
+            } else {
+                captureState = mayHaveSubmitted ? .saveUnconfirmed(recording) : .ready(recording)
+            }
             if !discardRequested { self.error = MainWindowModel.errorMessage(error) }
+            return nil
         }
     }
 

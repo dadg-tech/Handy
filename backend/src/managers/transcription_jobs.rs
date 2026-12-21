@@ -17,8 +17,11 @@ use std::thread;
 use std::time::Duration;
 
 use crate::actions::process_transcription_output;
-use crate::audio_toolkit::{audio::decode_audio_file_until, read_wav_samples};
-use crate::managers::history::{HistoryEntry, HistoryManager};
+use crate::audio_toolkit::{
+    audio::{decode_audio_file_until, decode_watched_audio_file_until},
+    read_wav_samples,
+};
+use crate::managers::history::{HistoryEntry, HistoryManager, WatchedImport};
 use crate::managers::transcription::{
     panic_payload_message, ChunkControl, Transcription, TranscriptionManager,
 };
@@ -98,9 +101,20 @@ pub struct TranscriptionJobManager {
 impl TranscriptionJobManager {
     /// Starts the thread that runs the jobs.
     pub fn new(app: &EngineContext) -> Arc<Self> {
+        let history = app.state::<Arc<HistoryManager>>();
+        let files = history.recover_watched_jobs().unwrap_or_else(|error| {
+            warn!("Could not recover watched transcription jobs: {error}");
+            VecDeque::new()
+        });
+        let jobs = Jobs {
+            files,
+            ..Jobs::default()
+        };
+        app.state::<Arc<TranscriptionManager>>()
+            .set_job_active(!jobs.is_idle());
         let manager = Arc::new(Self {
             app: app.clone(),
-            jobs: Mutex::new(Jobs::default()),
+            jobs: Mutex::new(jobs),
             wake: Condvar::new(),
         });
         let runner = Arc::clone(&manager);
@@ -123,8 +137,8 @@ impl TranscriptionJobManager {
     pub fn transcribe_file(&self, path: PathBuf) -> Result<HistoryEntry> {
         let hm = self.app.state::<Arc<HistoryManager>>();
         hm.ensure_disk_jobs_allowed()?;
-        let samples =
-            decode_import(&path, || true)?.ok_or_else(|| anyhow!("Audio decode cancelled"))?;
+        let samples = decode_import(&path, None, || true)?
+            .ok_or_else(|| anyhow!("Audio decode cancelled"))?;
 
         let file_name = format!(
             "handy-file-{}.wav",
@@ -136,7 +150,7 @@ impl TranscriptionJobManager {
             .unwrap_or_else(|| path.display().to_string());
         let entry = hm.save_file_entry(file_name, source_name, &samples)?;
         info!("Queued file transcription for history entry {}", entry.id);
-        self.queue(entry.id, false);
+        self.queue_saved_file(entry.id);
         Ok(entry)
     }
 
@@ -159,13 +173,17 @@ impl TranscriptionJobManager {
         queued.chain(running).collect()
     }
 
-    fn import_entry(&self, path: &Path, watched: Option<(&Path, &str)>) -> Result<bool> {
+    fn import_entry(&self, path: &Path, watched: Option<WatchedImport<'_>>) -> Result<bool> {
         let history = self.app.state::<Arc<HistoryManager>>();
         if let Some(entry) = history.queue_file_entry(path, watched)? {
-            self.queue(entry.id, false);
+            self.queue_saved_file(entry.id);
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub(crate) fn queue_saved_file(&self, id: i64) {
+        self.queue(id, false);
     }
 
     /// Queues the entry to be transcribed again from its recording, ahead
@@ -179,16 +197,6 @@ impl TranscriptionJobManager {
         }
         self.queue(entry_id, true);
         Ok(())
-    }
-
-    fn report_failure(&self, entry_id: i64, error: String) -> TranscriptionJobStatus {
-        warn!("Transcription of history entry {entry_id} failed: {error}");
-        notices::raise(
-            &self.app,
-            Notice::new(NoticeCode::FileTranscriptionFailed, NoticeSource::File)
-                .with_detail(error.clone()),
-        );
-        TranscriptionJobStatus::Failed { error }
     }
 
     /// Queues the entry to be transcribed from its recording, unless it
@@ -222,10 +230,11 @@ impl TranscriptionJobManager {
             let mut jobs = self.lock();
             let was_queued = jobs.unqueue(entry_id);
             if was_queued {
-                self.persist_outcome(entry_id, &TranscriptionJobStatus::Cancelled);
+                self.persist_outcome(entry_id, &TranscriptionJobStatus::Cancelled, false);
             }
             if let Some(running) = jobs.running.as_ref().filter(|r| r.entry_id == entry_id) {
                 running.cancelled.store(true, Ordering::Release);
+                self.persist_outcome(entry_id, &TranscriptionJobStatus::Cancelled, true);
             }
             self.sync_job_active(&jobs);
             (was_queued, jobs.is_idle())
@@ -259,10 +268,16 @@ impl TranscriptionJobManager {
         }
     }
 
-    fn persist_outcome(&self, entry_id: i64, status: &TranscriptionJobStatus) {
+    fn persist_outcome(
+        &self,
+        entry_id: i64,
+        status: &TranscriptionJobStatus,
+        only_recoverable_watch: bool,
+    ) {
         let history = self.app.state::<Arc<HistoryManager>>();
         if history.ensure_disk_jobs_allowed().is_ok() {
-            if let Err(error) = history.record_job_outcome(entry_id, status) {
+            if let Err(error) = history.record_job_outcome(entry_id, status, only_recoverable_watch)
+            {
                 warn!("Could not save job outcome for entry {entry_id}: {error}");
             }
         }
@@ -298,13 +313,39 @@ impl TranscriptionJobManager {
             let result = catch_unwind(AssertUnwindSafe(|| self.run_job(entry_id, &cancelled)))
                 .unwrap_or_else(|payload| Err(crashed(payload.as_ref())));
 
-            let status = match result {
-                Err(e) if !cancelled.load(Ordering::Acquire) => {
-                    self.report_failure(entry_id, e.to_string())
+            let (status, idle) = {
+                let mut jobs = self.lock();
+                let status = match &result {
+                    Err(error) if !cancelled.load(Ordering::Acquire) => {
+                        TranscriptionJobStatus::Failed {
+                            error: error.to_string(),
+                        }
+                    }
+                    Ok(JobEnd::Finished { .. }) => TranscriptionJobStatus::Finished,
+                    _ => TranscriptionJobStatus::Cancelled,
+                };
+                if status != TranscriptionJobStatus::Finished {
+                    self.persist_outcome(entry_id, &status, false);
                 }
-                Ok(JobEnd::Finished {
-                    post_process_failed,
-                }) => {
+                jobs.running = None;
+                self.sync_job_active(&jobs);
+                (status, jobs.is_idle())
+            };
+            match (&status, result) {
+                (TranscriptionJobStatus::Failed { error }, _) => {
+                    warn!("Transcription of history entry {entry_id} failed: {error}");
+                    notices::raise(
+                        &self.app,
+                        Notice::new(NoticeCode::FileTranscriptionFailed, NoticeSource::File)
+                            .with_detail(error.clone()),
+                    );
+                }
+                (
+                    _,
+                    Ok(JobEnd::Finished {
+                        post_process_failed,
+                    }),
+                ) => {
                     // Clear first, so the warning about this job survives it.
                     notices::clear(&self.app, NoticeSource::File);
                     if post_process_failed {
@@ -313,19 +354,9 @@ impl TranscriptionJobManager {
                             Notice::new(NoticeCode::FilePostProcessFailed, NoticeSource::File),
                         );
                     }
-                    TranscriptionJobStatus::Finished
                 }
-                _ => TranscriptionJobStatus::Cancelled,
-            };
-            if status != TranscriptionJobStatus::Finished {
-                self.persist_outcome(entry_id, &status);
+                _ => {}
             }
-            let idle = {
-                let mut jobs = self.lock();
-                jobs.running = None;
-                self.sync_job_active(&jobs);
-                jobs.is_idle()
-            };
             let tm = self.app.state::<Arc<TranscriptionManager>>();
             if idle {
                 // A dictation under way unloads the model itself when it ends.
@@ -344,6 +375,7 @@ impl TranscriptionJobManager {
         let tm = Arc::clone(&self.app.state::<Arc<TranscriptionManager>>());
         let entry = crate::runtime::block_on(hm.get_entry_by_id(entry_id))?
             .ok_or_else(|| anyhow!("History entry {} not found", entry_id))?;
+        hm.ensure_job_watch_enabled(entry_id)?;
         let control = Control {
             manager: self,
             entry_id: entry.id,
@@ -354,10 +386,11 @@ impl TranscriptionJobManager {
             return Ok(JobEnd::Cancelled);
         }
         let samples = if entry.audio_pending {
-            let source = hm
-                .import_source(entry.id)?
-                .ok_or_else(|| anyhow!("Import source not found"))?;
-            let Some(samples) = decode_import(&source, || !cancelled.load(Ordering::Acquire))?
+            let source = hm.import_source(entry.id)?;
+            let Some(samples) =
+                decode_import(&source.path, source.watch_revision.as_deref(), || {
+                    !cancelled.load(Ordering::Acquire) && hm.ensure_disk_jobs_allowed().is_ok()
+                })?
             else {
                 return Ok(JobEnd::Cancelled);
             };
@@ -373,6 +406,7 @@ impl TranscriptionJobManager {
         if samples.is_empty() {
             return Err(anyhow!("Recording has no audio samples"));
         }
+        hm.ensure_job_watch_enabled(entry_id)?;
 
         let Some(Transcription {
             text,
@@ -387,9 +421,10 @@ impl TranscriptionJobManager {
         if text.is_empty() {
             return Err(anyhow!("Recording contains no speech"));
         }
-        if cancelled.load(Ordering::Acquire) {
+        if !control.proceed() {
             return Ok(JobEnd::Cancelled);
         }
+        hm.ensure_job_watch_enabled(entry_id)?;
 
         let processed = crate::runtime::block_on(process_transcription_output(
             &self.app,
@@ -416,15 +451,29 @@ impl TranscriptionJobManager {
     }
 }
 
-fn decode_import(path: &Path, proceed: impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
+fn decode_import(
+    path: &Path,
+    watch_revision: Option<&str>,
+    proceed: impl Fn() -> bool,
+) -> Result<Option<Vec<f32>>> {
     // A malformed file may panic the decoder.
-    let samples = catch_unwind(AssertUnwindSafe(|| decode_audio_file_until(path, proceed)))
-        .unwrap_or_else(|payload| {
-            Err(anyhow!(
-                "Failed to read the file: {}",
-                panic_payload_message(payload.as_ref())
-            ))
-        })?;
+    let samples = catch_unwind(AssertUnwindSafe(|| match watch_revision {
+        Some(expected) => {
+            let (revision, hash) = expected
+                .rsplit_once(':')
+                .ok_or_else(|| anyhow!("Invalid watched import revision"))?;
+            decode_watched_audio_file_until(path, hash, proceed, |metadata| {
+                imports::verify_watch_revision(metadata, revision)
+            })
+        }
+        None => decode_audio_file_until(path, proceed),
+    }))
+    .unwrap_or_else(|payload| {
+        Err(anyhow!(
+            "Failed to read the file: {}",
+            panic_payload_message(payload.as_ref())
+        ))
+    })?;
     if samples.as_ref().is_some_and(Vec::is_empty) {
         return Err(anyhow!("The file has no audio"));
     }

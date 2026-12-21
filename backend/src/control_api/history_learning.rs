@@ -20,6 +20,8 @@ use std::{
     sync::Arc,
 };
 
+const RAM_ONLY_CORRECTIONS: &str = "Corrections cannot be learned from History in RAM-only mode.";
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum LearningRequest {
@@ -51,6 +53,9 @@ pub(super) async fn run(app: &Backend, request: LearningRequest) -> Result<Value
             target,
             project,
         } => {
+            if history_id < 0 {
+                return Err(ApiError(409, RAM_ONLY_CORRECTIONS.into()));
+            }
             let mistaken = term(mistaken)?;
             let corrected = term(corrected)?;
             if mistaken == corrected {
@@ -162,6 +167,9 @@ fn new_id() -> Result<String, ApiError> {
 }
 
 fn confirm(settings: &mut AppSettings, mut item: LearnedCorrection) -> Result<(), ApiError> {
+    if item.history_id.is_some() && settings.privacy_mode_ram_only {
+        return Err(ApiError(409, RAM_ONLY_CORRECTIONS.into()));
+    }
     use LearningTarget::*;
     let pattern = item.mistaken.as_deref().unwrap_or_default();
     let already_applied = match (item.project.as_ref(), item.target) {
@@ -317,6 +325,45 @@ mod tests {
             history_timestamp: Some(123),
             owns_global_item: false,
         }
+    }
+
+    #[tokio::test]
+    async fn ram_history_cannot_be_learned_after_leaving_ram_only_mode() {
+        let app = Backend::new();
+        for project in [None, Some(PathBuf::from("/project"))] {
+            let error = run(
+                &app,
+                LearningRequest::Confirm {
+                    history_id: -1,
+                    mistaken: "hand tea".into(),
+                    corrected: "Handy".into(),
+                    target: LearningTarget::Replacement,
+                    project,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0, 409);
+        }
+    }
+
+    #[test]
+    fn global_ram_only_mode_blocks_all_persistent_correction_targets() {
+        let mut settings = AppSettings {
+            privacy_mode_ram_only: true,
+            ..AppSettings::default()
+        };
+        for target in [
+            LearningTarget::Observation,
+            LearningTarget::Dictionary,
+            LearningTarget::Replacement,
+        ] {
+            let item = correction("private", 1, target);
+            assert_eq!(confirm(&mut settings, item).unwrap_err().0, 409);
+        }
+        assert!(settings.learned_corrections.is_empty());
+        assert!(settings.custom_words.is_empty());
+        assert!(settings.replacement_rules.is_empty());
     }
 
     #[test]

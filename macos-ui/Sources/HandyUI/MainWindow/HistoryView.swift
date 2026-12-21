@@ -510,7 +510,7 @@ private struct HistoryRow: View {
         .animation(motion.snappy, value: playing)
         .sheet(item: $tool) { tool in
             switch tool {
-            case .correction: HistoryCorrectionView(entry: entry, client: client)
+            case .correction: HistoryCorrectionView(entry: entry, model: model, client: client)
             case .comparison: HistoryModelComparisonView(entry: entry, client: client)
             }
         }
@@ -644,7 +644,7 @@ private struct HistoryRow: View {
 
             Menu {
                 Button(t("Correct Transcription"), systemImage: "pencil") { tool = .correction }
-                    .disabled(entry.displayText.isEmpty)
+                    .disabled(!entry.canLearnCorrection(ramOnly: model.settings?.privacyModeRamOnly == true))
                 Button(t("Compare Local Models"), systemImage: "waveform.path") { tool = .comparison }
             } label: {
                 actionLabel("ellipsis", title: t("Transcription Tools"))
