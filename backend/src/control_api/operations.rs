@@ -1392,6 +1392,23 @@ fn redact(mut settings: AppSettings) -> AppSettings {
 }
 
 fn apply_patch(current: &AppSettings, mut patch: Value) -> Result<AppSettings, ApiError> {
+    // The update lock covers both this check and the eventual write.
+    if let Some(expected) = patch
+        .as_object_mut()
+        .and_then(|fields| fields.remove("if_stt_http"))
+    {
+        #[derive(Deserialize)]
+        struct ExpectedHttp {
+            enabled: bool,
+            endpoint: String,
+        }
+        let expected: ExpectedHttp = decode(expected)?;
+        if expected.enabled != current.stt_http_enabled
+            || expected.endpoint != current.stt_http_endpoint
+        {
+            return Err(ApiError(412, "HTTP transcription settings changed".into()));
+        }
+    }
     if patch.get("external_script_path").is_some()
         || patch.get("paste_method").and_then(Value::as_str) == Some("external_script")
     {
@@ -1801,6 +1818,29 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn guarded_stt_http_patch_requires_the_reviewed_endpoint_and_enabled_state() {
+        let mut current = AppSettings {
+            stt_http_enabled: true,
+            stt_http_endpoint: "https://original.example/v1".into(),
+            stt_http_api_key: "saved".into(),
+            ..AppSettings::default()
+        };
+        let patch = json!({
+            "if_stt_http": {"enabled": true, "endpoint": "https://original.example/v1"},
+            "stt_http_api_key": "replacement",
+        });
+        let updated = apply_patch(&current, patch.clone()).unwrap();
+        assert_eq!(updated.stt_http_endpoint, current.stt_http_endpoint);
+        assert_eq!(updated.stt_http_api_key, "replacement");
+
+        current.stt_http_enabled = false;
+        assert_eq!(apply_patch(&current, patch.clone()).err().unwrap().0, 412);
+        current.stt_http_enabled = true;
+        current.stt_http_endpoint = "https://original.example/v2".into();
+        assert_eq!(apply_patch(&current, patch).err().unwrap().0, 412);
     }
 
     #[test]

@@ -4,6 +4,7 @@ struct MainWindowView: View {
     @Bindable var model: MainWindowModel
     let client: ControlApiClient
 
+    @ViewState private var dictationSettings = DictationSettingsState()
     @Namespace private var sidebarSelection
     @FocusState private var focusedSection: MainWindowSection?
     @Environment(\.roseMotion) private var motion
@@ -175,6 +176,10 @@ struct MainWindowView: View {
             guard let section = model.visibleSection else { return }
             await model.refresh(for: section, client: client)
         }
+        .task(id: model.visibleSection) {
+            guard model.visibleSection == .advanced || model.visibleSection == .postProcessing else { return }
+            await dictationSettings.refresh(client: client)
+        }
     }
 
     @ViewBuilder
@@ -187,14 +192,14 @@ struct MainWindowView: View {
         case .models:
             ModelsView(model: model, client: client)
         case .postProcessing:
-            PostProcessingView(model: model, client: client)
+            PostProcessingView(model: model, client: client, dictationSettings: dictationSettings)
         case .automation:
             AutomationView(model: model, client: client)
         case .voiceMode:
             VoiceModeView(client: client, model: model.voice, hud: model.hud,
                           visible: model.visibleSection == .voiceMode)
         case .advanced:
-            AdvancedSettingsView(model: model, client: client)
+            AdvancedSettingsView(model: model, client: client, dictationSettings: dictationSettings)
         case .debug:
             DebugSettingsView(model: model, client: client)
         case .about:

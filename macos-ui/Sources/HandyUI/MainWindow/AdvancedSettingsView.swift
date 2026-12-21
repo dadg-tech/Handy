@@ -71,6 +71,7 @@ struct AdvancedSettingsView: View {
     @Environment(\.strings) private var t
     @Bindable var model: MainWindowModel
     let client: ControlApiClient
+    let dictationSettings: DictationSettingsState
     @ViewState private var state = AdvancedState()
 
     var body: some View {
@@ -81,6 +82,7 @@ struct AdvancedSettingsView: View {
             }
             RoseSettingsPage {
                 audioSection
+                DictationSettingsView(state: dictationSettings, client: client, section: .advanced)
                 clipboardSection
                 controlAPISection
             }
