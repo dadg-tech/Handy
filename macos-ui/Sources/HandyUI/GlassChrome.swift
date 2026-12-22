@@ -8,11 +8,11 @@ struct RoseMotion {
     let reduceMotion: Bool
 
     var enabled: Bool { !reduceMotion }
-    static let feedbackDuration: TimeInterval = 0.12
+    static let feedbackDuration: TimeInterval = 0.10
     var feedback: Animation? { enabled ? .easeOut(duration: Self.feedbackDuration) : nil }
-    var snappy: Animation? { enabled ? .snappy(duration: 0.22, extraBounce: 0.03) : nil }
-    var glide: Animation? { enabled ? .smooth(duration: 0.20) : nil }
-    var reveal: Animation? { enabled ? .spring(duration: 0.30, bounce: 0.06) : nil }
+    var snappy: Animation? { enabled ? .easeOut(duration: 0.16) : nil }
+    var glide: Animation? { enabled ? .easeOut(duration: 0.16) : nil }
+    var reveal: Animation? { enabled ? .easeOut(duration: 0.25) : nil }
     var gentle: Animation? { enabled ? .easeInOut(duration: 0.65) : nil }
     var progress: Animation? { enabled ? .smooth(duration: 0.25) : nil }
     var meter: Animation? { enabled ? .interpolatingSpring(stiffness: 260, damping: 22) : nil }
@@ -260,16 +260,13 @@ struct RosePalette {
 
     func rgb(_ accent: Accent) -> UInt32 {
         switch (accent, dark) {
-        case (.rose, true): 0xF28CBB
-        case (.roseDeep, true): 0xEA7CAE
-        case (.switchTrack, true): 0xB83772
-        case (.moss, true): 0x86C9A4
+        case (.rose, true), (.roseDeep, true), (.switchTrack, true): 0x38BDF8
+        case (.rose, false), (.roseDeep, false), (.switchTrack, false): 0x005BC5
+        case (.moss, true): 0x62DBAB
+        case (.moss, false): 0x116445
         case (.cyan, true): 0x69C9FF
-        case (.amber, true): 0xFBBF24
-        case (.rose, false): 0xC93B7D
-        case (.roseDeep, false), (.switchTrack, false): 0xB82E6F
-        case (.moss, false): 0x22704D
         case (.cyan, false): 0x0B6EA8
+        case (.amber, true): 0xFBBF24
         case (.amber, false): 0x854D00
         }
     }
@@ -280,25 +277,19 @@ struct RosePalette {
               blue: Double(rgb & 255) / 255)
     }
 
-    var backdropStart: Color { Self.color(dark ? 0x1C1C21 : 0xFAF7F9) }
-    var backdropEnd: Color { Self.color(dark ? 0x17171D : 0xF4EEF3) }
-    var blush: Color { Self.color(dark ? 0xF28CBB : 0xFAA2CA).opacity(dark ? 0.09 : 0.18) }
-    var lavender: Color { Self.color(dark ? 0x69A5FF : 0xC7B9EF).opacity(dark ? 0.12 : 0.16) }
-    var label: Color { dark ? .white : Self.color(0x1A1619) }
-    var sidebarFill: Color {
-        if opaque { return Self.color(dark ? 0x201D26 : 0xFCF8FB) }
-        return .white.opacity(dark ? 0.035 : 0.45)
-    }
+    var canvas: Color { Self.color(dark ? 0x07090D : 0xEEF2F8) }
+    var label: Color { Self.color(dark ? 0xF3F7FB : 0x092F43) }
+    var action: Color { Self.color(rgb(.rose)) }
+    var onAction: Color { Self.color(dark ? 0x092137 : 0xFFFFFF) }
+    var danger: Color { Self.color(dark ? 0xFB8297 : 0xAA243D) }
+    var sidebarFill: Color { cardFill }
     var hairline: Color {
-        (dark ? Color.white : .black).opacity(increasedContrast ? 0.48 : (dark ? 0.08 : 0.07))
+        (dark ? Color.white : .black).opacity(increasedContrast ? 0.48 : (dark ? 0.14 : 0.13))
     }
-    var activeFill: Color { Self.color(dark ? 0xF28CBB : 0xDA5893).opacity(dark ? 0.16 : 0.13) }
-    var activeBorder: Color { Self.color(dark ? 0xF28CBB : 0xDA5893).opacity(increasedContrast ? 0.85 : 0.28) }
-    var activeIcon: Color { Self.color(dark ? 0xF28CBB : 0xC23878) }
-    var cardFill: Color {
-        if opaque { return Self.color(dark ? 0x28242F : 0xFFFFFF) }
-        return .white.opacity(dark ? 0.055 : 0.76)
-    }
+    var activeFill: Color { action.opacity(dark ? 0.16 : 0.10) }
+    var activeBorder: Color { action.opacity(increasedContrast ? 0.85 : 0.40) }
+    var activeIcon: Color { action }
+    var cardFill: Color { Self.color(dark ? 0x11151E : 0xFFFFFF) }
     var cardBorder: Color {
         (dark ? Color.white : .black).opacity(increasedContrast ? 0.55 : (dark ? 0.10 : 0.08))
     }
@@ -321,51 +312,9 @@ enum RoseGlass {
     static let moss = RosePalette.adaptive(.moss)
     static let cyan = RosePalette.adaptive(.cyan)
     static let amber = RosePalette.adaptive(.amber)
-    static let outer: CGFloat = 20
-    static let inner: CGFloat = 12
+    static let outer: CGFloat = 24
+    static let inner: CGFloat = 16
     static let keycap: CGFloat = 5
-}
-
-struct RoseWindowBackdrop: View {
-    var frosted = true
-    var activeEnergy = false
-    @Environment(\.roseMotion) private var motion
-    @Environment(\.rosePalette) private var palette
-
-    var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                if frosted && !palette.opaque { RoseWindowFrost() }
-                LinearGradient(colors: [palette.backdropStart, palette.backdropEnd],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .opacity(frosted && !palette.opaque ? 0.92 : 1)
-                RadialGradient(colors: [palette.blush, .clear],
-                               center: UnitPoint(x: 0.90, y: 0.06), startRadius: 0,
-                               endRadius: geometry.size.width * 0.57)
-                RadialGradient(colors: [palette.lavender, .clear],
-                               center: .bottomLeading, startRadius: 0,
-                               endRadius: geometry.size.width * 0.55)
-                RadialGradient(colors: [RoseGlass.rose.opacity(0.07), .clear],
-                               center: .topTrailing, startRadius: 0,
-                               endRadius: geometry.size.width * 0.68)
-                    .opacity(activeEnergy ? 1 : 0)
-                    .animation(motion.gentle, value: activeEnergy)
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
-
-private struct RoseWindowFrost: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .underWindowBackground
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
 struct RoseGlassCard: ViewModifier {
@@ -379,7 +328,6 @@ struct RoseGlassCard: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: RoseGlass.inner)
         content.background {
             shape.fill(palette.cardFill)
-                .shadow(color: .black.opacity(palette.dark ? 0 : 0.04), radius: 8, y: 2)
             shape.fill(LinearGradient(colors: [tint.opacity(strength), (endTint ?? tint).opacity(strength)],
                                       startPoint: .topLeading, endPoint: .bottomTrailing))
             shape.strokeBorder(LinearGradient(
@@ -623,14 +571,16 @@ struct RosePillButtonStyle: ButtonStyle {
     @Environment(\.roseMotion) private var motion
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 7)
+        let shape = RoundedRectangle(cornerRadius: 8)
+        let primary = tone == .rose
         let color: Color = switch tone {
         case .neutral: .primary
-        case .rose: palette.dark ? RoseGlass.rose : RoseGlass.deepRose
+        case .rose: palette.onAction
         case .moss: RoseGlass.moss
         case .amber: RoseGlass.amber
-        case .destructive: RosePalette.color(palette.dark ? 0xF87171 : 0xB52543)
+        case .destructive: palette.danger
         }
+        let interactionColor = primary ? palette.label : color
         return surface(configuration.label
             .font(.caption.weight(.semibold))
             .foregroundStyle(color)
@@ -639,14 +589,12 @@ struct RosePillButtonStyle: ButtonStyle {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background {
-                if palette.opaque {
-                    shape.fill(palette.cardFill)
-                }
-                shape.fill(color.opacity(configuration.isPressed ? 0.20 : 0.07))
+                shape.fill(primary ? palette.action : palette.cardFill)
+                shape.fill(interactionColor.opacity(configuration.isPressed ? 0.16 : (primary ? 0 : 0.07)))
                 shape.strokeBorder(color.opacity(0.18))
                 if enabled {
-                    HoverFillOverlay(kind: .roundedRect(7),
-                                     color: NSColor(color).withAlphaComponent(0.08),
+                    HoverFillOverlay(kind: .roundedRect(8),
+                                     color: NSColor(interactionColor).withAlphaComponent(0.08),
                                      border: NSColor(color).withAlphaComponent(0.20))
                 }
             }, in: shape)
@@ -659,7 +607,7 @@ struct RosePillButtonStyle: ButtonStyle {
     @ViewBuilder
     private func surface<Label: View>(_ label: Label, in shape: RoundedRectangle) -> some View {
         #if compiler(>=6.2)
-        if #available(macOS 26.0, *), glass && !palette.opaque {
+        if #available(macOS 26.0, *), glass && tone != .rose && !palette.opaque {
             label.glassEffect(.regular.interactive(enabled && motion.enabled), in: shape)
         } else {
             label
@@ -673,6 +621,7 @@ struct RosePillButtonStyle: ButtonStyle {
 struct RoseSwitchStyle: ToggleStyle {
     @Environment(\.roseMotion) private var motion
     var showsLabel = true
+    @Environment(\.rosePalette) private var palette
 
     func makeBody(configuration: Configuration) -> some View {
         HStack {
@@ -687,7 +636,7 @@ struct RoseSwitchStyle: ToggleStyle {
                     .fill(configuration.isOn ? RoseGlass.switchTrack : Color.primary.opacity(0.14))
                     .frame(width: 28, height: 16)
                     .overlay {
-                        Circle().fill(.white).frame(width: 12, height: 12)
+                        Circle().fill(configuration.isOn ? palette.onAction : .white).frame(width: 12, height: 12)
                             .offset(x: configuration.isOn ? 6 : -6)
                     }
                     .animation(motion.glide, value: configuration.isOn)
@@ -832,23 +781,17 @@ struct RosePillChip: View {
 struct KeycapBadge: View {
     let binding: String
     @Environment(\.strings) private var t
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.rosePalette) private var palette
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: RoseGlass.keycap)
-        let dark = scheme == .dark
-        let fill = dark ? Color.white.opacity(0.10) : Color.white.opacity(0.72)
-        let border = dark ? Color.white.opacity(0.16) : Color.black.opacity(0.16)
         Text(ShortcutKeyFormatter.displayName(for: binding, language: t.language))
             .font(.system(.caption, design: .rounded, weight: .semibold))
             .lineLimit(1).minimumScaleFactor(0.75)
             .padding(.horizontal, 7).padding(.vertical, 3)
             .background {
-                shape.fill(opaque ? RosePalette.color(dark ? 0x38333F : 0xFCF9FC) : fill)
-                shape.strokeBorder(border)
-                shape.strokeBorder(.linearGradient(colors: [.white.opacity(dark ? 0.16 : 0.9), .clear],
-                                                   startPoint: .top, endPoint: .center), lineWidth: 0.5)
+                shape.fill(palette.cardFill)
+                shape.strokeBorder(palette.cardBorder)
             }
     }
 }

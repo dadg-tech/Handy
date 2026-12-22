@@ -73,10 +73,7 @@ struct MenuBarView: View {
         }
         .padding(11)
         .frame(width: 300)
-        .background {
-            MenuBackdrop(hud: hud)
-                .opacity(!palette.opaque ? 0.86 : 1)
-        }
+        .background(palette.cardFill)
         .handyAppearance(menu.appearance)
         .environment(\.roseSuspended, !menu.visible)
         .onAppear { menu.visible = true }
@@ -88,13 +85,8 @@ struct MenuBarView: View {
 
     private func tile(voice: Bool) -> some View {
         let active = voice ? hud.snapshot.voiceActive : hud.statusIsRecording
-        let color = voice ? RoseGlass.cyan : RoseGlass.rose
-        let tint = RosePalette.color(voice ? 0x69C9FF : 0xF28CBB)
-        let endTint = RosePalette.color(voice ? 0x587DF0 : 0xDA5893)
-        let startOpacity = voice ? (active ? 0.20 : 0.11) : (active ? 0.26 : 0.14)
-        let endOpacity = voice ? (active ? 0.12 : 0.06) : (active ? 0.13 : 0.07)
-        let borderOpacity = voice ? (active ? 0.32 : 0.20) : (active ? 0.36 : 0.22)
-        let shape = RoundedRectangle(cornerRadius: 10)
+        let color = palette.action
+        let shape = RoundedRectangle(cornerRadius: RoseGlass.inner)
         let key = voice ? "voice_mode" : menu.dictationBinding
         let title = voice ? t("Voice Tile") : t(active ? "Dictating" : "Dictate")
         return Button {
@@ -138,12 +130,11 @@ struct MenuBarView: View {
             .padding(9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                if palette.opaque { shape.fill(palette.cardFill) }
-                shape.fill(.linearGradient(colors: [tint.opacity(startOpacity), endTint.opacity(endOpacity)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing))
-                shape.strokeBorder(tint.opacity(borderOpacity))
+                shape.fill(palette.canvas)
+                shape.fill(color.opacity(active ? 0.15 : 0.06))
+                shape.strokeBorder(color.opacity(active || palette.increasedContrast ? 0.72 : 0.32))
             }
-            .modifier(RoseHoverCard(tint: color, cornerRadius: 10))
+            .modifier(RoseHoverCard(tint: color, cornerRadius: RoseGlass.inner))
             .contentShape(shape)
         }
         .buttonStyle(RoseCardButtonStyle())
@@ -182,15 +173,6 @@ private struct MenuVoiceSymbol: View {
     var body: some View {
         Image(systemName: "waveform.circle")
             .symbolEffect(.variableColor.iterative, isActive: motion.enabled && hud.voiceOrbAnimating)
-    }
-}
-
-private struct MenuBackdrop: View {
-    let hud: HudState
-    @Environment(\.roseSuspended) private var suspended
-
-    var body: some View {
-        RoseWindowBackdrop(frosted: false, activeEnergy: !suspended && (hud.statusIsRecording || hud.voiceOrbAnimating))
     }
 }
 

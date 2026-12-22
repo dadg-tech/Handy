@@ -257,10 +257,10 @@ struct RoseGlassTests {
     @Test func paletteTokensResolveForEachAppearance() {
         let light = RosePalette(colorScheme: .light, reduceTransparency: false)
         let dark = RosePalette(colorScheme: .dark, reduceTransparency: false)
-        #expect(light.rgb(.rose) == 0xC93B7D)
-        #expect(dark.rgb(.rose) == 0xF28CBB)
-        #expect(light.rgb(.roseDeep) == 0xB82E6F)
-        #expect(dark.rgb(.roseDeep) == 0xEA7CAE)
+        #expect(light.rgb(.rose) == 0x005BC5)
+        #expect(dark.rgb(.rose) == 0x38BDF8)
+        #expect(light.rgb(.roseDeep) == 0x005BC5)
+        #expect(dark.rgb(.roseDeep) == 0x38BDF8)
         let environment = EnvironmentValues()
         func luminance(_ color: Color) -> Float {
             let ink = color.resolve(in: environment)
@@ -268,13 +268,13 @@ struct RoseGlassTests {
         }
         let lightRoseText = RosePalette.color(light.rgb(.roseDeep))
         let darkRoseText = RosePalette.color(dark.rgb(.rose))
-        #expect((luminance(light.backdropEnd) + 0.05) / (luminance(lightRoseText) + 0.05) >= 4.5)
-        #expect((luminance(darkRoseText) + 0.05) / (luminance(dark.backdropEnd) + 0.05) >= 4.5)
+        #expect((luminance(light.canvas) + 0.05) / (luminance(lightRoseText) + 0.05) >= 4.5)
+        #expect((luminance(darkRoseText) + 0.05) / (luminance(dark.canvas) + 0.05) >= 4.5)
         let darkCard = RosePalette(colorScheme: .dark, reduceTransparency: true).cardFill
         let timecode = RosePalette.color(dark.rgb(.roseDeep))
         #expect((luminance(timecode) + 0.05) / (luminance(darkCard) + 0.05) >= 4.5)
         let track = RosePalette.color(dark.rgb(.switchTrack))
-        #expect(1.05 / (luminance(track) + 0.05) >= 4.5)
+        #expect((luminance(track) + 0.05) / (luminance(dark.onAction) + 0.05) >= 4.5)
         let amber = RosePalette.color(light.rgb(.amber))
         func blend(_ foreground: Color, over background: Color, opacity: Double) -> Color {
             let fg = foreground.resolve(in: environment)
@@ -282,14 +282,14 @@ struct RoseGlassTests {
             func channel(_ a: Float, _ b: Float) -> Double { Double(a) * opacity + Double(b) * (1 - opacity) }
             return Color(red: channel(fg.red, bg.red), green: channel(fg.green, bg.green), blue: channel(fg.blue, bg.blue))
         }
-        let banner = blend(amber, over: light.backdropStart, opacity: 0.10)
+        let banner = blend(amber, over: light.canvas, opacity: 0.10)
         #expect((luminance(banner) + 0.05) / (luminance(amber) + 0.05) >= 4.5)
         let hud = RosePalette.color(0x08070D)
         let cancel = blend(.white, over: hud, opacity: HudGlass.symbolOpacity * HudGlass.idleControlOpacity)
         #expect((luminance(cancel) + 0.05) / (luminance(hud) + 0.05) >= 4.5)
         let opaque = RosePalette(colorScheme: .light, reduceTransparency: true)
         #expect(opaque.cardFill.resolve(in: EnvironmentValues()).opacity == 1)
-        #expect(light.cardFill.resolve(in: EnvironmentValues()).opacity < 1)
+        #expect(light.cardFill.resolve(in: EnvironmentValues()).opacity == 1)
     }
 
     @Test func increasedContrastStrengthensSeparatorsAndCards() {

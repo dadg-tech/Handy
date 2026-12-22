@@ -65,10 +65,6 @@ struct MainWindowView: View {
     @Environment(\.rosePalette) private var palette
 
     private var t: L10n { model.appearance.strings }
-    private var voiceActivity: Bool {
-        model.hud.isRecordingLike || model.hud.snapshot.voiceSpeaking
-    }
-
     var body: some View {
         HStack(spacing: 0) {
             if !model.sidebarCollapsed {
@@ -78,7 +74,7 @@ struct MainWindowView: View {
             detail
         }
         .animation(motion.snappy, value: model.sidebarCollapsed)
-        .background { RoseWindowBackdrop(frosted: true, activeEnergy: voiceActivity) }
+        .background { palette.canvas }
         .ignoresSafeArea(edges: .top)
         .sheet(isPresented: $model.showPermissionsOnboarding) {
             PermissionsOnboardingView(client: client, window: model, model: model.onboarding) {
