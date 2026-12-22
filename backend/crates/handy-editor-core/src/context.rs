@@ -1298,13 +1298,17 @@ impl OriginalsStore {
 
     /// Seed from translation edit-cache keys.
     pub fn seed_from_edit_cache<'a>(&self, entries: impl Iterator<Item = (&'a str, &'a str)>) {
+        let mut translations: Vec<_> = entries
+            .filter_map(|(key, value)| match key.split_once('\0') {
+                Some((mode @ ("en_prompt" | crate::cache::EN_PROMPT_CACHE_MODE), raw_ru)) => {
+                    Some((mode, raw_ru, value))
+                }
+                _ => None,
+            })
+            .collect();
+        translations.sort_by_key(|(mode, _, _)| *mode != crate::cache::EN_PROMPT_CACHE_MODE);
         if let Ok(mut map) = self.map.lock() {
-            for (key, value) in entries {
-                let Some(("en_prompt" | crate::cache::EN_PROMPT_CACHE_MODE, raw_ru)) =
-                    key.split_once('\0')
-                else {
-                    continue;
-                };
+            for (_, raw_ru, value) in translations {
                 let raw_ru = raw_ru.trim();
                 if raw_ru.is_empty() || !has_cyrillic(raw_ru) || value.trim().is_empty() {
                     continue;
@@ -1892,6 +1896,25 @@ mod tests {
         {
             let _ = (path, seconds);
         }
+    }
+
+    #[test]
+    fn originals_seed_prefers_current_translations_and_keeps_existing_originals() {
+        let store = OriginalsStore::new(None, false);
+        store.put("Existing translation", "Сохранённый оригинал");
+        store.seed_from_edit_cache(
+            [
+                ("en_prompt\0Старый текст", "Shared translation"),
+                ("en_prompt:v2\0Новый текст", "shared translation"),
+                ("en_prompt\0Запасной текст", "Legacy translation"),
+                ("en_prompt:v2\0Другой текст", "Existing translation"),
+            ]
+            .into_iter(),
+        );
+
+        assert_eq!(store.get("Shared translation"), "Новый текст");
+        assert_eq!(store.get("Legacy translation"), "Запасной текст");
+        assert_eq!(store.get("Existing translation"), "Сохранённый оригинал");
     }
 
     #[test]

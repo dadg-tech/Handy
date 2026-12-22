@@ -1799,31 +1799,35 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let service = EditorService::new(
+        let mut service = EditorService::new(
             EditorConfig {
                 persist_cache: Some(true),
+                post_process_backend: Some("opencode".into()),
                 ..EditorConfig::default()
             },
             paths,
             SecretStore::memory(),
         );
+        service.backend = Arc::new(DegradedFallbackBackend::new());
+        service.edit_cache.set_persist(false);
+        service.originals.set_persist(false);
 
         assert_eq!(
             service.edit(draft, "en_prompt", &mut HashMap::new()).await,
             draft
         );
-        service.edit_cache.set_persist(false);
         service
             .edit_cache
             .put("en_prompt", draft, "Open the project settings.");
+        let context = r#"{"recent_transcripts":["Проверь логи"]}"#;
         let contextual = format!(
-            "<context>\n{{\"recent_transcripts\":[\"Проверь логи\"]}}\n</context>\n\n<transcription>\n{draft}\n</transcription>"
+            "<context>\n{context}\n</context>\n\n<transcription>\n{draft}\n</transcription>"
         );
         assert_eq!(
             service
                 .edit(&contextual, "en_prompt", &mut HashMap::new())
                 .await,
-            draft
+            format!("[Window context: {context}]\n{draft}")
         );
         assert_eq!(
             service.edit(draft, "en_prompt", &mut HashMap::new()).await,
