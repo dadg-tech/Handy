@@ -236,16 +236,59 @@ fn quiet_voice_gain_reaches_vad_and_audio_within_full_scale() {
     h.sink.process_chunk(chunk(&[1.0, -1.0, 0.5, -0.5], FRAME));
     let samples = h.sink.finish().samples;
     assert_eq!(samples, *h.fed.lock().unwrap());
-    let first = samples.first_chunk::<FRAME>();
-    assert_eq!(
-        first,
-        Some(&[0.005 * 3.16, -0.005 * 3.16, 0.002 * 3.16, -0.002 * 3.16])
-    );
+    let first = samples.first_chunk::<FRAME>().expect("first frame");
+    assert!((first[0] - 0.005 * 3.16).abs() < 1e-3);
+    assert!(first[0] >= 0.005 * 3.16 - 1e-6);
+    assert!(first
+        .iter()
+        .all(|sample| sample.abs() <= 0.005 * 6.0 + 1e-4));
     let last = samples.last_chunk::<FRAME>();
     assert!(last.is_some_and(|frame| frame.iter().all(|s| (-1.0..=1.0).contains(s))));
     for sample in samples {
         assert!((-1.0..=1.0).contains(&sample));
     }
+}
+
+#[test]
+fn quiet_voice_keeps_adaptive_preamp_and_enforces_minimum_gain_floor() {
+    // Very quiet speech (peak 0.01) still reaches the adaptive preamp's higher
+    // ~6x gain instead of being capped at the 3.16x floor.
+    let mut very_quiet = harness_with_gain(VadPolicy::Disabled, 3.16);
+    for _ in 0..400 {
+        very_quiet
+            .sink
+            .process_chunk(chunk(&[0.01, -0.01, 0.01, -0.01], FRAME));
+    }
+    let samples = very_quiet.sink.finish().samples;
+    let peak = samples
+        .iter()
+        .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+    assert!(
+        peak > 0.01 * 5.5,
+        "adaptive preamp should exceed floor: {peak}"
+    );
+    assert!(peak <= 0.01 * 6.0 + 1e-4);
+
+    // Normal quiet speech near the target peak (0.07, still under 0.08) gets
+    // the 3.16x quiet-mode floor even though the adaptive target is ~1.14x.
+    let mut floor = harness_with_gain(VadPolicy::Disabled, 3.16);
+    for _ in 0..40 {
+        floor
+            .sink
+            .process_chunk(chunk(&[0.07, -0.07, 0.07, -0.07], FRAME));
+    }
+    let samples = floor.sink.finish().samples;
+    let settled = samples.last_chunk::<FRAME>().expect("last frame");
+    assert!((settled[0].abs() - 0.07 * 3.16).abs() < 1e-3);
+    assert!(samples.iter().all(|sample| (-1.0..=1.0).contains(sample)));
+
+    // Quiet mode never hard-clips loud input.
+    let mut loud = harness_with_gain(VadPolicy::Disabled, 3.16);
+    loud.sink
+        .process_chunk(chunk(&[1.0, -1.0, 0.5, -0.5], FRAME));
+    let samples = loud.sink.finish().samples;
+    assert!(samples.iter().all(|sample| (-1.0..=1.0).contains(sample)));
+    assert!(samples[0] > 0.98 && samples[0] <= 1.0);
 }
 
 #[test]

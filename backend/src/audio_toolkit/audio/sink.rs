@@ -133,9 +133,8 @@ pub struct CapturedAudio {
 pub struct CaptureSink {
     vad: CaptureVad,
     policy: VadPolicy,
-    input_gain: f32,
+    min_gain: f32,
     preamp: QuietPreamp,
-    gain_buffer: Vec<f32>,
     visualizer: AudioVisualiser,
     on_levels: LevelCallback,
     on_audio: AudioFrameCallback,
@@ -155,24 +154,30 @@ const VISUALIZER_BUCKETS: usize = 16;
 /// starts just below 1.0 so boost never produces hard clipping.
 const SOFT_LIMIT_THRESHOLD: f32 = 0.98;
 
+/// Smoothly saturate anything above the soft threshold, keeping the result
+/// inside `[-1.0, 1.0]`. Samples below the threshold pass unchanged.
+pub(crate) fn apply_soft_limit(sample: f32) -> f32 {
+    let magnitude = sample.abs();
+    if !magnitude.is_finite() {
+        return sample.clamp(-1.0, 1.0);
+    }
+    if magnitude <= SOFT_LIMIT_THRESHOLD {
+        return sample;
+    }
+    let ceiling = 1.0 - SOFT_LIMIT_THRESHOLD;
+    let over = (magnitude - SOFT_LIMIT_THRESHOLD) / ceiling;
+    sample.signum() * (SOFT_LIMIT_THRESHOLD + ceiling * over.tanh())
+}
+
 /// Boost a sample by `gain` and smoothly saturate anything above the soft
 /// threshold, keeping the result inside `[-1.0, 1.0]`. At `gain == 1.0` this
 /// is the exact identity.
+#[cfg(test)]
 pub(crate) fn apply_input_gain(sample: f32, gain: f32) -> f32 {
     if gain == 1.0 {
         return sample;
     }
-    let amplified = sample * gain;
-    let magnitude = amplified.abs();
-    if !magnitude.is_finite() {
-        return amplified.clamp(-1.0, 1.0);
-    }
-    if magnitude <= SOFT_LIMIT_THRESHOLD {
-        return amplified;
-    }
-    let ceiling = 1.0 - SOFT_LIMIT_THRESHOLD;
-    let over = (magnitude - SOFT_LIMIT_THRESHOLD) / ceiling;
-    amplified.signum() * (SOFT_LIMIT_THRESHOLD + ceiling * over.tanh())
+    apply_soft_limit(sample * gain)
 }
 
 struct QuietPreamp {
@@ -181,7 +186,9 @@ struct QuietPreamp {
 }
 
 impl QuietPreamp {
-    fn apply<'a>(&'a mut self, frame: &'a [f32], valid: usize) -> &'a [f32] {
+    /// Adaptive preamp with a minimum gain floor. Quiet mode raises `min_gain`
+    /// and soft-limits the resulting signal instead of bypassing the preamp.
+    fn apply<'a>(&'a mut self, frame: &'a [f32], valid: usize, min_gain: f32) -> &'a [f32] {
         const MAX_GAIN: f32 = 6.0;
         const TARGET_PEAK: f32 = 0.08;
         const NOISE_FLOOR: f32 = 0.001;
@@ -189,30 +196,59 @@ impl QuietPreamp {
         const RISE_SAMPLES: f32 = constants::WHISPER_SAMPLE_RATE as f32 * 0.064;
         const FALL_SAMPLES: usize = constants::WHISPER_SAMPLE_RATE as usize * 4 / 1000;
 
-        let peak = frame[..valid].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
-        if peak <= NOISE_FLOOR || peak >= TARGET_PEAK {
-            self.gain = 1.0;
+        let min_gain = min_gain.max(1.0);
+        if valid == 0 {
             return frame;
+        }
+        let peak = frame[..valid].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+        let apply_limit = min_gain > 1.0;
+        let render =
+            |buffer: &mut Vec<f32>, start: f32, target_gain: f32, ramp: usize, step: f32| {
+                buffer.clear();
+                buffer.extend(frame.iter().enumerate().map(|(i, &sample)| {
+                    if i >= valid {
+                        return sample;
+                    }
+                    let gain = if ramp == 0 {
+                        target_gain
+                    } else {
+                        start + step * (i + 1).min(ramp) as f32
+                    };
+                    let amplified = sample * gain;
+                    if apply_limit {
+                        apply_soft_limit(amplified)
+                    } else {
+                        amplified
+                    }
+                }));
+            };
+        if peak <= NOISE_FLOOR || peak >= TARGET_PEAK {
+            self.gain = min_gain;
+            if !apply_limit {
+                return frame;
+            }
+            render(&mut self.buffer, min_gain, min_gain, 0, 0.0);
+            return &self.buffer;
         }
 
         let activity = ((peak - NOISE_FLOOR) / (FULL_GAIN_AT - NOISE_FLOOR)).min(1.0);
-        let target = 1.0 + activity * ((TARGET_PEAK / peak).clamp(1.0, MAX_GAIN) - 1.0);
-        let gain_ceiling = TARGET_PEAK / peak;
-        let start = self.gain.min(gain_ceiling);
-        self.gain = (start + (MAX_GAIN - 1.0) * valid as f32 / RISE_SAMPLES).min(target);
+        let adaptive_target = 1.0 + activity * ((TARGET_PEAK / peak).clamp(1.0, MAX_GAIN) - 1.0);
+        let target = adaptive_target.max(min_gain);
+        let gain_ceiling = (TARGET_PEAK / peak).max(min_gain);
+        let start = self.gain.clamp(min_gain, gain_ceiling.max(min_gain));
+        let next = if start > target {
+            target
+        } else {
+            (start + (MAX_GAIN - 1.0) * valid as f32 / RISE_SAMPLES).min(target)
+        };
+        self.gain = next.max(min_gain);
         let ramp = if start > self.gain {
             valid.min(FALL_SAMPLES)
         } else {
             valid
         };
         let step = (self.gain - start) / ramp as f32;
-        self.buffer.clear();
-        self.buffer.extend(
-            frame
-                .iter()
-                .enumerate()
-                .map(|(i, &sample)| sample * (start + step * (i + 1).min(ramp) as f32)),
-        );
+        render(&mut self.buffer, start, self.gain, ramp, step);
         &self.buffer
     }
 }
@@ -238,10 +274,9 @@ impl CaptureSink {
                 gain: 1.0,
                 buffer: Vec::with_capacity(vad.frame_samples()),
             },
-            gain_buffer: Vec::with_capacity(vad.frame_samples()),
             vad,
             policy,
-            input_gain: input_gain.max(1.0),
+            min_gain: input_gain.max(1.0),
             visualizer: AudioVisualiser::new(
                 constants::WHISPER_SAMPLE_RATE,
                 VISUALIZER_WINDOW,
@@ -317,29 +352,12 @@ impl Sink for CaptureSink {
 
         // Mono by construction: the recorder mixes down or picks one channel.
         let real = &chunk.samples[..chunk.valid_frames];
-        let frame = if self.input_gain > 1.0 {
-            self.gain_buffer.clear();
-            self.gain_buffer
-                .extend(chunk.samples.iter().enumerate().map(|(index, &sample)| {
-                    if index < chunk.valid_frames {
-                        apply_input_gain(sample, self.input_gain)
-                    } else {
-                        sample
-                    }
-                }));
-            if let Some(levels) = self
-                .visualizer
-                .feed(&self.gain_buffer[..chunk.valid_frames])
-            {
-                (self.on_levels)(levels);
-            }
-            self.gain_buffer.as_slice()
-        } else {
-            if let Some(levels) = self.visualizer.feed(real) {
-                (self.on_levels)(levels);
-            }
-            self.preamp.apply(chunk.samples, chunk.valid_frames)
-        };
+        let frame = self
+            .preamp
+            .apply(chunk.samples, chunk.valid_frames, self.min_gain);
+        if let Some(levels) = self.visualizer.feed(&frame[..real.len()]) {
+            (self.on_levels)(levels);
+        }
         let filter_audio = self.policy != VadPolicy::Disabled;
         if !filter_audio {
             Self::emit(&mut self.samples, &self.on_audio, &frame[..real.len()]);

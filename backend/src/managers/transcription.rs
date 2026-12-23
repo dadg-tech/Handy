@@ -1913,7 +1913,11 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
         task: run_plan.task,
         language: run_plan.language,
         target_language: run_plan.target_language,
-        vocabulary: vocabulary_for_model(info.supports_vocabulary, &settings.custom_words),
+        vocabulary: vocabulary_for_model(
+            info.supports_vocabulary,
+            &settings.custom_words,
+            &settings.ephemeral_context_words,
+        ),
         ..Default::default()
     };
 
@@ -2144,15 +2148,27 @@ fn with_model_detected_language(
     }
 }
 
-/// Custom words for transcribe-cpp's `vocabulary` slot, in priority order.
-/// Empty for models without Feature::Vocabulary, which would warn on every run
-/// and rely on fuzzy correction instead.
-fn vocabulary_for_model(supports_vocabulary: bool, custom_words: &[String]) -> Vec<String> {
-    if supports_vocabulary {
-        custom_words.to_vec()
-    } else {
-        Vec::new()
+/// Custom words and transient context hints for transcribe-cpp's `vocabulary`
+/// slot, in priority order. Empty for models without Feature::Vocabulary, which
+/// would warn on every run and rely on fuzzy correction instead. Ephemeral
+/// hints only reach the model prompt; fuzzy replacement only uses persisted
+/// `custom_words`.
+fn vocabulary_for_model(
+    supports_vocabulary: bool,
+    custom_words: &[String],
+    ephemeral_context_words: &[String],
+) -> Vec<String> {
+    if !supports_vocabulary {
+        return Vec::new();
     }
+    let mut seen = std::collections::HashSet::new();
+    custom_words
+        .iter()
+        .chain(ephemeral_context_words)
+        .filter(|word| !word.trim().is_empty())
+        .filter(|word| seen.insert(word.to_lowercase()))
+        .cloned()
+        .collect()
 }
 
 /// Whether `text` is the custom words read back instead of a transcript. A
@@ -3044,6 +3060,39 @@ mod tests {
             assert!(!echoes_vocabulary(speech, &words), "{speech}");
         }
         assert!(!echoes_vocabulary("Handy Qwen VRAM", &[]));
+    }
+
+    #[test]
+    fn ephemeral_context_hints_prompt_stt_but_never_fuzzy_replace_transcripts() {
+        let words = vocabulary_for_model(
+            true,
+            &["Handy".to_string()],
+            &["handy".to_string(), "GitHub".to_string(), "".to_string()],
+        );
+        assert_eq!(words, vec!["Handy".to_string(), "GitHub".to_string()]);
+        assert!(
+            vocabulary_for_model(false, &["Handy".to_string()], &["GitHub".to_string()]).is_empty()
+        );
+
+        let settings = AppSettings {
+            selected_language: "en".to_string(),
+            ephemeral_context_words: vec!["GitHub".to_string(), "Kubernetes".to_string()],
+            ..Default::default()
+        };
+        assert!(serde_json::to_value(&settings)
+            .unwrap()
+            .get("ephemeral_context_words")
+            .is_none());
+        let evidence = OutputLanguageEvidence::UserSelected("en".to_string());
+        let supported = languages(&["en"]);
+        let unchanged = post_process_transcription_text(
+            "use github and kubernetes".to_string(),
+            &settings,
+            false,
+            &evidence,
+            &supported,
+        );
+        assert_eq!(unchanged, "use github and kubernetes");
     }
 }
 

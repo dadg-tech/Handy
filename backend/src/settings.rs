@@ -575,6 +575,11 @@ pub struct AppSettings {
     pub log_level: LogLevel,
     #[serde(default)]
     pub custom_words: Vec<String>,
+    /// Transient vocabulary hints derived from opted-in screen/clipboard
+    /// context. Feeds only the local STT vocabulary/initial prompt and is
+    /// never persisted or used for fuzzy post-replacement.
+    #[serde(skip)]
+    pub ephemeral_context_words: Vec<String>,
     #[serde(default = "default_true")]
     pub app_profiles_enabled: bool,
     #[serde(default)]
@@ -1293,6 +1298,7 @@ pub fn get_default_settings() -> AppSettings {
         debug_mode: false,
         log_level: default_log_level(),
         custom_words: Vec::new(),
+        ephemeral_context_words: Vec::new(),
         app_profiles_enabled: default_true(),
         app_profiles: Vec::new(),
         voice_commands_enabled: false,

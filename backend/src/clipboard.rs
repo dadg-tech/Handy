@@ -173,8 +173,9 @@ fn copy_and_restore_selection(app: &Backend) -> Result<Option<String>, String> {
 
 /// Read bounded plain-text clipboard content for opt-in screen/clipboard
 /// context. Never reads while secure input is active or when the pasteboard
-/// carries transient/concealed/auto-generated marker types.
-pub(crate) fn read_clipboard_text(max_chars: usize) -> Option<String> {
+/// carries transient/concealed/auto-generated marker types. Secrets are
+/// redacted over the raw bounded text before clipping when requested.
+pub(crate) fn read_clipboard_text(max_chars: usize, redact_secrets: bool) -> Option<String> {
     if max_chars == 0 || crate::secure_input::is_enabled_now() {
         return None;
     }
@@ -193,10 +194,7 @@ pub(crate) fn read_clipboard_text(max_chars: usize) -> Option<String> {
     }
     // SAFETY: AppKit exports this process-lifetime pasteboard type constant.
     let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
-    let text = text.to_string();
-    let bounded: String = text.chars().take(max_chars).collect();
-    let trimmed = bounded.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    crate::audio_toolkit::text::context_snippet(&text.to_string(), None, max_chars, redact_secrets)
 }
 
 pub(crate) fn write_text_to_clipboard(text: &str) -> Result<(), String> {

@@ -164,7 +164,7 @@ impl ActiveAppContext {
     }
 
     pub(crate) fn with_browser_url(mut self) -> Self {
-        if looks_like_browser(&self) {
+        if looks_like_browser(&self) && !crate::secure_input::is_enabled_now() {
             if let Some(pid) = self.pid {
                 if let Some(url) = macos::browser_url(pid) {
                     if let Some(domain) = extract_domain_from_url(&url) {
@@ -176,6 +176,35 @@ impl ActiveAppContext {
         }
         self
     }
+}
+
+/// Whether a text field has address/location-bar metadata rather than being
+/// an arbitrary text field whose value merely looks URL-like.
+fn is_address_bar_field(
+    role: &str,
+    subrole: Option<&str>,
+    identifier: Option<&str>,
+    description: Option<&str>,
+    title: Option<&str>,
+) -> bool {
+    if subrole == Some("AXSecureTextField") || role == "AXSecureTextField" {
+        return false;
+    }
+    if !matches!(role, "AXTextField" | "AXComboBox") {
+        return false;
+    }
+    if role == "AXComboBox" || subrole == Some("AXSearchField") {
+        return true;
+    }
+    [identifier, description, title]
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            let lower = value.to_ascii_lowercase();
+            ["address", "location", "url", "omnibox", "browser_address"]
+                .iter()
+                .any(|needle| lower.contains(needle))
+        })
 }
 
 mod macos {
@@ -292,6 +321,9 @@ mod macos {
     }
 
     pub(super) fn browser_url(pid: i32) -> Option<String> {
+        if crate::secure_input::is_enabled_now() {
+            return None;
+        }
         // SAFETY: AX creates an application element for the supplied PID.
         let app = unsafe { AXUIElementCreateApplication(pid) };
         if app.is_null() {
@@ -306,8 +338,12 @@ mod macos {
         }
         let deadline = Instant::now() + TOTAL_BUDGET;
         let mut nodes = 0;
-        search_url(window.0, 0, &mut nodes, deadline)
-            .filter(|url| super::extract_domain_from_url(url).is_some())
+        let web_area = search_web_area_url(window.0, 0, &mut nodes, deadline);
+        if web_area.is_some() {
+            return web_area;
+        }
+        nodes = 0;
+        search_address_bar_url(window.0, 0, &mut nodes, deadline)
     }
 
     fn text_field_url(element: *const c_void) -> Option<String> {
@@ -327,41 +363,51 @@ mod macos {
         }
     }
 
-    fn search_url(
+    fn element_string(element: *const c_void, attribute: &str) -> Option<String> {
+        copy_ax_attribute(element, attribute).and_then(|value| value.read_string())
+    }
+
+    fn address_bar_url(element: *const c_void) -> Option<String> {
+        let role = element_string(element, "AXRole")?;
+        if !matches!(role.as_str(), "AXTextField" | "AXComboBox") {
+            return None;
+        }
+        let subrole = element_string(element, "AXSubrole");
+        let identifier = element_string(element, "AXIdentifier");
+        let description = element_string(element, "AXDescription");
+        let title = element_string(element, "AXTitle");
+        if !super::is_address_bar_field(
+            &role,
+            subrole.as_deref(),
+            identifier.as_deref(),
+            description.as_deref(),
+            title.as_deref(),
+        ) {
+            return None;
+        }
+        text_field_url(element)
+    }
+
+    fn children_of(element: *const c_void) -> Option<OwnedCf> {
+        let children = copy_ax_attribute(element, "AXChildren")?;
+        // SAFETY: value owns a live CoreFoundation object.
+        (unsafe { CFGetTypeID(children.0) } == unsafe { CFArrayGetTypeID() }).then_some(children)
+    }
+
+    fn search_children(
         element: *const c_void,
         depth: usize,
         nodes: &mut usize,
         deadline: Instant,
+        mut visit: impl FnMut(*const c_void, usize, &mut usize, Instant) -> Option<String>,
     ) -> Option<String> {
-        if Instant::now() >= deadline || depth > MAX_DEPTH || *nodes >= MAX_NODES {
+        if Instant::now() >= deadline || depth >= MAX_DEPTH || *nodes >= MAX_NODES {
             return None;
         }
-        // SAFETY: CFGetTypeID accepts any live CF pointer.
         if unsafe { CFGetTypeID(element) } != unsafe { AXUIElementGetTypeID() } {
             return None;
         }
-        *nodes += 1;
-        // SAFETY: element was checked to be an AXUIElement.
-        unsafe { AXUIElementSetMessagingTimeout(element, AX_TIMEOUT) };
-        let role = copy_ax_attribute(element, "AXRole")
-            .and_then(|value| value.read_string())
-            .unwrap_or_default();
-        if role == "AXWebArea" {
-            return copy_ax_attribute(element, "AXURL").and_then(|value| value.read_url());
-        }
-        if role == "AXTextField" {
-            if let Some(url) = text_field_url(element) {
-                return Some(url);
-            }
-        }
-        if depth >= MAX_DEPTH {
-            return None;
-        }
-        let children = copy_ax_attribute(element, "AXChildren")?;
-        // SAFETY: value owns a live CoreFoundation object.
-        if unsafe { CFGetTypeID(children.0) } != unsafe { CFArrayGetTypeID() } {
-            return None;
-        }
+        let children = children_of(element)?;
         // SAFETY: children was checked to be a CFArray.
         let count = unsafe { CFArrayGetCount(children.0) };
         let limit = count.clamp(0, 64);
@@ -375,11 +421,58 @@ mod macos {
             if child.is_null() {
                 continue;
             }
-            if let Some(url) = search_url(child, depth + 1, nodes, deadline) {
+            if let Some(url) = visit(child, depth + 1, nodes, deadline) {
                 return Some(url);
             }
         }
         None
+    }
+
+    fn search_web_area_url(
+        element: *const c_void,
+        depth: usize,
+        nodes: &mut usize,
+        deadline: Instant,
+    ) -> Option<String> {
+        if Instant::now() >= deadline || depth > MAX_DEPTH || *nodes >= MAX_NODES {
+            return None;
+        }
+        if unsafe { CFGetTypeID(element) } != unsafe { AXUIElementGetTypeID() } {
+            return None;
+        }
+        *nodes += 1;
+        // SAFETY: element was checked to be an AXUIElement.
+        unsafe { AXUIElementSetMessagingTimeout(element, AX_TIMEOUT) };
+        let role = element_string(element, "AXRole").unwrap_or_default();
+        if role == "AXWebArea" {
+            return copy_ax_attribute(element, "AXURL")
+                .and_then(|value| value.read_url())
+                .filter(|url| super::extract_domain_from_url(url).is_some());
+        }
+        search_children(element, depth, nodes, deadline, search_web_area_url)
+    }
+
+    fn search_address_bar_url(
+        element: *const c_void,
+        depth: usize,
+        nodes: &mut usize,
+        deadline: Instant,
+    ) -> Option<String> {
+        if Instant::now() >= deadline || depth > MAX_DEPTH || *nodes >= MAX_NODES {
+            return None;
+        }
+        if unsafe { CFGetTypeID(element) } != unsafe { AXUIElementGetTypeID() } {
+            return None;
+        }
+        *nodes += 1;
+        // SAFETY: element was checked to be an AXUIElement.
+        unsafe { AXUIElementSetMessagingTimeout(element, AX_TIMEOUT) };
+        if let Some(url) =
+            address_bar_url(element).filter(|url| super::extract_domain_from_url(url).is_some())
+        {
+            return Some(url);
+        }
+        search_children(element, depth, nodes, deadline, search_address_bar_url)
     }
 }
 
@@ -886,5 +979,74 @@ pub(crate) mod tests {
         assert!(!effective.post_process_enabled);
         assert!(effective.auto_submit);
         assert_eq!(base.custom_words, vec!["Handy", "Rust", "Handy"]);
+    }
+}
+
+#[cfg(test)]
+mod address_bar_tests {
+    use super::is_address_bar_field;
+
+    #[test]
+    fn rejects_arbitrary_and_secure_text_fields() {
+        assert!(!is_address_bar_field(
+            "AXTextField",
+            None,
+            Some("note_editor"),
+            Some("Notes"),
+            Some("Draft"),
+        ));
+        assert!(!is_address_bar_field(
+            "AXTextField",
+            Some("AXSecureTextField"),
+            Some("address_bar"),
+            Some("Address"),
+            Some("URL"),
+        ));
+        assert!(!is_address_bar_field(
+            "AXStaticText",
+            Some("AXSearchField"),
+            Some("address_bar"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn accepts_address_bar_metadata_and_comboboxes() {
+        assert!(is_address_bar_field(
+            "AXTextField",
+            Some("AXSearchField"),
+            None,
+            None,
+            None,
+        ));
+        assert!(is_address_bar_field(
+            "AXTextField",
+            None,
+            Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"),
+            None,
+            None,
+        ));
+        assert!(is_address_bar_field(
+            "AXTextField",
+            None,
+            None,
+            Some("Address and search bar"),
+            None,
+        ));
+        assert!(is_address_bar_field(
+            "AXComboBox",
+            None,
+            Some("omnibox"),
+            None,
+            None,
+        ));
+        assert!(is_address_bar_field(
+            "AXTextField",
+            None,
+            None,
+            None,
+            Some("Location"),
+        ));
     }
 }

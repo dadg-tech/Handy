@@ -520,6 +520,15 @@ pub(crate) fn extract_high_signal_terms(text: &str, limit: usize) -> Vec<String>
     terms
 }
 
+fn capture_context_allowed(
+    settings: &AppSettings,
+    same_target: bool,
+    secure_input: bool,
+    focused_secure_field: bool,
+) -> bool {
+    !settings.privacy_mode_ram_only && same_target && !secure_input && !focused_secure_field
+}
+
 fn append_context_vocabulary(
     words: &mut Vec<String>,
     visible_text: Option<&str>,
@@ -536,7 +545,10 @@ fn append_context_vocabulary(
         .collect();
     let mut added = 0;
     for text in [visible_text, clipboard].into_iter().flatten() {
-        for term in high_signal_terms(text) {
+        // Never let credential fragments enter the STT vocabulary hints,
+        // regardless of whether context redaction is enabled.
+        let sanitized = crate::audio_toolkit::text::hide_secrets(text);
+        for term in high_signal_terms(&sanitized) {
             if added >= limit {
                 return;
             }
@@ -704,6 +716,18 @@ async fn post_process_transcription(
     };
     let ([transcription], placeholders) = redact_output_fields(settings, [transcription]);
     let (system_prompt, user_message) = build_post_process_messages(prompt, &transcription);
+    let privacy_ram_only = settings.privacy_mode_ram_only
+        || app.is_some_and(|app| get_settings(app).privacy_mode_ram_only);
+    let private_context = privacy_ram_only.then(|| {
+        let mut context = app_context.cloned().unwrap_or_default();
+        context.visible_text = None;
+        context.clipboard = None;
+        context
+    });
+    let app_context = match &private_context {
+        Some(context) => Some(context),
+        None => app_context,
+    };
     let user_message = if settings.context_aware_post_processing && !prompt.contains("${output}") {
         let recent = if settings.include_recent_history_context {
             recent
@@ -1437,18 +1461,37 @@ impl ShortcutAction for TranscribeAction {
             }
         }
         if edit_start.is_none()
+            && !settings.privacy_mode_ram_only
             && (settings.include_screen_context || settings.include_clipboard_context)
         {
-            if !crate::secure_input::is_enabled_now() {
+            let current = crate::app_context::active_app_context_fast();
+            let same_target = app_context.pid.is_some()
+                && current.pid == app_context.pid
+                && current.bundle_id == app_context.bundle_id;
+            if capture_context_allowed(
+                &settings,
+                same_target,
+                crate::secure_input::is_enabled_now(),
+                crate::macos_ax::is_focused_element_secure(),
+            ) {
                 if settings.include_screen_context {
-                    app_context.visible_text = crate::macos_ax::read_focused_text_snippet(500);
+                    if let Some(pid) = app_context.pid {
+                        app_context.visible_text = crate::macos_ax::read_focused_text_snippet(
+                            pid,
+                            500,
+                            settings.redact_secrets_before_llm,
+                        );
+                    }
                 }
                 if settings.include_clipboard_context {
-                    app_context.clipboard = crate::clipboard::read_clipboard_text(400);
+                    app_context.clipboard = crate::clipboard::read_clipboard_text(
+                        400,
+                        settings.redact_secrets_before_llm,
+                    );
                 }
             }
             append_context_vocabulary(
-                &mut settings.custom_words,
+                &mut settings.ephemeral_context_words,
                 app_context.visible_text.as_deref(),
                 app_context.clipboard.as_deref(),
                 24,
@@ -2524,6 +2567,14 @@ fn paste_dictation(
             && crate::clipboard::sends_keys(settings.paste_method))
         .then(CommandTarget::capture)
         .flatten();
+        let watch_target = (remember
+            && crate::clipboard::sends_keys(settings.paste_method)
+            && !pasted_text.is_empty()
+            && settings.passive_correction_learning_enabled
+            && !settings.privacy_mode_ram_only
+            && !crate::secure_input::is_enabled_now())
+        .then(crate::macos_ax::focused_element_identity)
+        .flatten();
         let outcome =
             utils::paste_with_settings_locked(text, app.clone(), settings, guard, selected_text);
         if outcome == Ok(utils::PasteOutcome::Pasted)
@@ -2532,19 +2583,25 @@ fn paste_dictation(
             let confirmed =
                 command_target.and_then(|target| VerifiedInsertion::confirm(&target, &pasted_text));
             remember_verified_insertion(confirmed);
-            if remember
-                && crate::clipboard::sends_keys(settings.paste_method)
-                && !pasted_text.is_empty()
-                && settings.passive_correction_learning_enabled
-                && !settings.privacy_mode_ram_only
-                && !crate::secure_input::is_enabled_now()
-            {
+            if let Some(watch_target) = watch_target.filter(|_| {
+                remember
+                    && crate::clipboard::sends_keys(settings.paste_method)
+                    && !pasted_text.is_empty()
+                    && settings.passive_correction_learning_enabled
+                    && !settings.privacy_mode_ram_only
+                    && !crate::secure_input::is_enabled_now()
+            }) {
                 let project = target
                     .as_ref()
                     .and_then(|context| context.document_path())
                     .and_then(|document| crate::post_paste_watch::project_root(&document))
                     .and_then(|root| root.to_str().map(str::to_owned));
-                crate::post_paste_watch::start(app.clone(), pasted_text.clone(), project);
+                crate::post_paste_watch::start(
+                    app.clone(),
+                    pasted_text.clone(),
+                    project,
+                    watch_target,
+                );
             }
         }
         if remember
@@ -3429,5 +3486,57 @@ mod tests {
         assert!(!clipboard.contains("bearer"));
         assert_eq!(target, "<transcription>\ntarget\n</transcription>");
         assert_eq!(context.get("url"), None);
+    }
+    #[test]
+    fn context_capture_requires_privacy_same_target_and_no_secure_focus() {
+        let settings = AppSettings {
+            include_screen_context: true,
+            include_clipboard_context: true,
+            ..Default::default()
+        };
+        assert!(super::capture_context_allowed(
+            &settings, true, false, false
+        ));
+        assert!(!super::capture_context_allowed(
+            &settings, false, false, false
+        ));
+        assert!(!super::capture_context_allowed(
+            &settings, true, true, false
+        ));
+        assert!(!super::capture_context_allowed(
+            &settings, true, false, true
+        ));
+        let private = AppSettings {
+            privacy_mode_ram_only: true,
+            ..settings.clone()
+        };
+        assert!(!super::capture_context_allowed(
+            &private, true, false, false
+        ));
+    }
+
+    #[test]
+    fn post_processing_drops_captured_context_in_ram_only_mode() {
+        let (url, request) = serve_once(r#"{"choices":[{"message":{"content":"Edited"}}]}"#);
+        let mut settings = post_process_settings(&url);
+        settings.context_aware_post_processing = true;
+        settings.privacy_mode_ram_only = true;
+        let mut app = crate::app_context::ActiveAppContext::default();
+        app.app_name = Some("Editor".into());
+        app.visible_text = Some("visible screen secret".into());
+        app.clipboard = Some("clipboard secret".into());
+        let result = crate::runtime::block_on(post_process_transcription(
+            &settings,
+            "target",
+            Some(&app),
+            &[],
+            None,
+        ));
+        assert!(matches!(result, super::PostProcessOutcome::Done(_)));
+        let request = request.join().unwrap();
+        let user = request["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("\"app\":\"Editor\""));
+        assert!(!user.contains("visible screen secret"));
+        assert!(!user.contains("clipboard secret"));
     }
 }

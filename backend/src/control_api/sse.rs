@@ -122,7 +122,7 @@ async fn serve_events_with_policy<S>(
 
     // Subscribe *before* snapshotting so no revision can land in the gap.
     let (mut events, mut mic_level) = bus.subscribe();
-    let snapshot = bus.snapshot();
+    let snapshot = snapshot_for_stream(bus.snapshot(), honor_control_api_disable);
     let mut last_sent_revision = snapshot.revision;
     if stopped(control)
         || ui_ipc_stopped(&ui_ipc_shutdown)
@@ -179,14 +179,19 @@ async fn serve_events_with_policy<S>(
                         if envelope.revision <= last_sent_revision {
                             continue;
                         }
-                        if write_envelope(stream, &envelope).await.is_err() {
-                            return;
+                        let revision = envelope.revision;
+                        if let Some(envelope) =
+                            envelope_for_stream(envelope, honor_control_api_disable)
+                        {
+                            if write_envelope(stream, &envelope).await.is_err() {
+                                return;
+                            }
                         }
-                        last_sent_revision = envelope.revision;
+                        last_sent_revision = revision;
                     }
                     Err(RecvError::Lagged(_)) => {
                         drain_broadcast(&mut events);
-                        let snapshot = bus.snapshot();
+                        let snapshot = snapshot_for_stream(bus.snapshot(), honor_control_api_disable);
                         if write_snapshot(stream, &snapshot).await.is_err() {
                             return;
                         }
@@ -244,6 +249,33 @@ pub(super) fn bus_from_control(control: &Control) -> Result<Arc<UiEventBus>, Api
         .try_state::<Arc<UiEventBus>>()
         .cloned()
         .ok_or_else(|| ApiError(503, "UI event bus unavailable".into()))
+}
+
+/// Strip UI-private correction suggestions from snapshots sent over the
+/// public Control API stream. Private UI IPC passes `honor_control_api_disable`
+/// as false and receives them unchanged.
+fn snapshot_for_stream(mut snapshot: UiSnapshot, honor_control_api_disable: bool) -> UiSnapshot {
+    if honor_control_api_disable {
+        snapshot.pending_correction_suggestion = None;
+    }
+    snapshot
+}
+
+fn envelope_for_stream(
+    mut envelope: UiEventEnvelope,
+    honor_control_api_disable: bool,
+) -> Option<UiEventEnvelope> {
+    if !honor_control_api_disable {
+        return Some(envelope);
+    }
+    match &mut envelope.event {
+        UiEvent::CorrectionSuggestion { .. } => None,
+        UiEvent::Snapshot(snapshot) => {
+            snapshot.pending_correction_suggestion = None;
+            Some(envelope)
+        }
+        _ => Some(envelope),
+    }
 }
 
 async fn write_snapshot<S>(stream: &mut S, snapshot: &UiSnapshot) -> std::io::Result<()>
@@ -455,5 +487,53 @@ mod tests {
             ..envelope
         };
         assert!(newer.revision > snapshot_revision);
+    }
+    #[test]
+    fn public_control_stream_hides_private_correction_suggestions() {
+        let mut snapshot = UiEventBus::new().snapshot();
+        snapshot.pending_correction_suggestion = Some(crate::events::CorrectionSuggestion {
+            id: "s1".into(),
+            mistaken: "hand tea".into(),
+            corrected: "Handy".into(),
+            history_id: None,
+            project: None,
+        });
+        let public = snapshot_for_stream(snapshot.clone(), true);
+        assert_eq!(public.pending_correction_suggestion, None);
+        let private = snapshot_for_stream(snapshot.clone(), false);
+        assert_eq!(
+            private.pending_correction_suggestion,
+            snapshot.pending_correction_suggestion
+        );
+
+        let envelope = UiEventEnvelope {
+            instance_id: "abc".into(),
+            revision: 7,
+            generation: 1,
+            event: UiEvent::Snapshot(snapshot.clone()),
+        };
+        let public_envelope = envelope_for_stream(envelope.clone(), true).unwrap();
+        match public_envelope.event {
+            UiEvent::Snapshot(snapshot) => assert_eq!(snapshot.pending_correction_suggestion, None),
+            other => panic!("unexpected event {other:?}"),
+        }
+        let private_envelope = envelope_for_stream(envelope, false).unwrap();
+        match private_envelope.event {
+            UiEvent::Snapshot(snapshot) => {
+                assert!(snapshot.pending_correction_suggestion.is_some())
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        let suggestion_envelope = UiEventEnvelope {
+            instance_id: "abc".into(),
+            revision: 8,
+            generation: 1,
+            event: UiEvent::CorrectionSuggestion {
+                suggestion: snapshot.pending_correction_suggestion,
+            },
+        };
+        assert!(envelope_for_stream(suggestion_envelope.clone(), true).is_none());
+        assert!(envelope_for_stream(suggestion_envelope, false).is_some());
     }
 }

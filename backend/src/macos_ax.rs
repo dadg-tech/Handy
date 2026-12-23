@@ -15,6 +15,13 @@ pub(crate) struct FocusedElementIdentity {
     description: Option<String>,
 }
 
+fn identity_matches(
+    expected: &FocusedElementIdentity,
+    actual: Option<&FocusedElementIdentity>,
+) -> bool {
+    actual == Some(expected)
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn verify_trailing_utf16_range(
     value: &str,
@@ -41,11 +48,12 @@ fn utf16_byte_offset(value: &str, offset: usize) -> Option<usize> {
 
 #[cfg(target_os = "macos")]
 pub(crate) use platform::{
-    focused_element_identity, read_focused_text_snippet, read_selected_text, replace_selected_text,
-    replace_trailing_text_at_caret, CommandTarget, PastedSpanHandle,
+    focused_element_identity, is_focused_element_secure, read_focused_text_snippet,
+    read_selected_text, replace_selected_text, replace_trailing_text_at_caret, CommandTarget,
+    PastedSpanHandle,
 };
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn snippet_around_caret(
     value: &str,
     caret_utf16: Option<usize>,
@@ -77,8 +85,13 @@ fn snippet_around_caret(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn read_focused_text_snippet(_: usize) -> Option<String> {
+pub(crate) fn read_focused_text_snippet(_: i32, _: usize, _: bool) -> Option<String> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_focused_element_secure() -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -86,7 +99,7 @@ pub(crate) struct PastedSpanHandle;
 
 #[cfg(not(target_os = "macos"))]
 impl PastedSpanHandle {
-    pub(crate) fn capture_after_paste(_: &str) -> Option<Self> {
+    pub(crate) fn capture_after_paste(_: &str, _: &FocusedElementIdentity) -> Option<Self> {
         None
     }
 
@@ -135,8 +148,7 @@ pub(crate) fn replace_trailing_text_at_caret(
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{
-        snippet_around_caret, utf16_byte_offset, verify_trailing_utf16_range, AxReplaceOutcome,
-        FocusedElementIdentity,
+        utf16_byte_offset, verify_trailing_utf16_range, AxReplaceOutcome, FocusedElementIdentity,
     };
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSString;
@@ -298,9 +310,19 @@ mod platform {
                 .transpose()
         }
 
+        fn pid(&self) -> Option<i32> {
+            let mut pid = 0;
+            // SAFETY: self owns a live AX element and pid is a writable out parameter.
+            (unsafe { AXUIElementGetPid(self.0.as_ptr(), &mut pid) } == 0).then_some(pid)
+        }
+
+        fn is_secure_text_field(&self) -> bool {
+            self.subrole().ok().flatten().as_deref() == Some(SECURE_TEXT_FIELD)
+                || self.text("AXRole").as_deref() == Some(SECURE_TEXT_FIELD)
+        }
+
         fn allows_text_replacement(&self) -> bool {
-            self.subrole()
-                .is_ok_and(|role| role.as_deref() != Some(SECURE_TEXT_FIELD))
+            !self.is_secure_text_field()
         }
 
         fn text(&self, name: &str) -> Option<String> {
@@ -334,13 +356,8 @@ mod platform {
         }
 
         fn identity(&self) -> Option<FocusedElementIdentity> {
-            let mut pid = 0;
-            // SAFETY: self owns a live AX element and pid is a writable out parameter.
-            if unsafe { AXUIElementGetPid(self.0.as_ptr(), &mut pid) } != 0 {
-                return None;
-            }
             Some(FocusedElementIdentity {
-                pid,
+                pid: self.pid()?,
                 role: self.text("AXRole")?,
                 subrole: self.subrole().ok()?,
                 identifier: self.text("AXIdentifier"),
@@ -548,12 +565,17 @@ mod platform {
     }
 
     impl PastedSpanHandle {
-        pub(crate) fn capture_after_paste(pasted_text: &str) -> Option<Self> {
+        pub(crate) fn capture_after_paste(
+            pasted_text: &str,
+            expected: &FocusedElementIdentity,
+        ) -> Option<Self> {
             if pasted_text.is_empty() || crate::secure_input::is_enabled_now() {
                 return None;
             }
             let element = Arc::new(Element::focused()?);
-            if !element.allows_text_replacement() {
+            if !element.allows_text_replacement()
+                || !super::identity_matches(expected, element.identity().as_ref())
+            {
                 return None;
             }
             let value = element.text(VALUE)?;
@@ -606,25 +628,38 @@ mod platform {
         element.text(SELECTED_TEXT)
     }
 
-    pub(crate) fn read_focused_text_snippet(max_chars: usize) -> Option<String> {
+    pub(crate) fn is_focused_element_secure() -> bool {
+        Element::focused().is_some_and(|element| element.is_secure_text_field())
+    }
+
+    pub(crate) fn read_focused_text_snippet(
+        expected_pid: i32,
+        max_chars: usize,
+        redact_secrets: bool,
+    ) -> Option<String> {
         if max_chars == 0 || crate::secure_input::is_enabled_now() {
             return None;
         }
         let element = Element::focused()?;
-        if !element.allows_text_replacement() {
+        if element.pid() != Some(expected_pid) || !element.allows_text_replacement() {
             return None;
         }
         if let Some(selected) = element
             .text(SELECTED_TEXT)
             .filter(|text| !text.trim().is_empty())
         {
-            return snippet_around_caret(&selected, None, max_chars);
+            return crate::audio_toolkit::text::context_snippet(
+                &selected,
+                None,
+                max_chars,
+                redact_secrets,
+            );
         }
         let value = element.text(VALUE)?;
         let caret = element
             .range()
             .and_then(|range| usize::try_from(range.location).ok());
-        snippet_around_caret(&value, caret, max_chars)
+        crate::audio_toolkit::text::context_snippet(&value, caret, max_chars, redact_secrets)
     }
 
     pub(crate) fn replace_selected_text(
@@ -817,5 +852,25 @@ mod tests {
             snippet_around_caret("привет мир", Some(6), 6).as_deref(),
             Some("вет ми")
         );
+    }
+    #[test]
+    fn pasted_span_identity_must_match_the_dispatch_target() {
+        let identity = |identifier: &str| super::FocusedElementIdentity {
+            pid: 42,
+            role: "AXTextArea".into(),
+            subrole: None,
+            identifier: Some(identifier.into()),
+            description: None,
+        };
+        let expected = identity("editor");
+        assert!(super::identity_matches(
+            &expected,
+            Some(&identity("editor"))
+        ));
+        assert!(!super::identity_matches(
+            &expected,
+            Some(&identity("other-field"))
+        ));
+        assert!(!super::identity_matches(&expected, None));
     }
 }

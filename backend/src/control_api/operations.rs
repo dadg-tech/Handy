@@ -282,13 +282,7 @@ impl Control {
                     .then(|| resolve_profile(&settings.app_profiles, &context))
                     .flatten()
                     .map(|profile| &profile.id);
-                Ok(json!({
-                    "bundle_id": context.bundle_id,
-                    "app_name": context.app_name,
-                    "url": context.url,
-                    "domain": context.domain,
-                    "matched_profile_id": profile_id,
-                }))
+                Ok(active_app_payload(&context, profile_id.map(String::as_str)))
             }
             ListProfiles => serialize(get_settings(app).app_profiles),
             ListReplacements => serialize(get_settings(app).replacement_rules),
@@ -1318,6 +1312,20 @@ pub(super) fn update_automation_item(
     }
 }
 
+fn active_app_payload(
+    context: &crate::app_context::ActiveAppContext,
+    profile_id: Option<&str>,
+) -> Value {
+    // Keep the raw URL internal: query strings and credentials must never leak
+    // through the public Control API or MCP responses.
+    json!({
+        "bundle_id": context.bundle_id,
+        "app_name": context.app_name,
+        "domain": context.domain,
+        "matched_profile_id": profile_id,
+    })
+}
+
 fn upsert_by_id<T: Serialize>(
     items: &mut Vec<T>,
     item: T,
@@ -2236,5 +2244,20 @@ mod tests {
             404
         );
         assert_eq!(delete_prompt(&mut settings, &baseline).unwrap_err().0, 409);
+    }
+    #[test]
+    fn active_app_payload_exposes_domain_but_not_raw_url() {
+        let context = crate::app_context::ActiveAppContext {
+            bundle_id: Some("com.google.Chrome".into()),
+            app_name: Some("Google Chrome".into()),
+            url: Some("https://example.com/callback?token=secret".into()),
+            domain: Some("example.com".into()),
+            ..Default::default()
+        };
+        let payload = active_app_payload(&context, Some("profile"));
+        assert_eq!(payload["domain"], "example.com");
+        assert_eq!(payload["matched_profile_id"], "profile");
+        assert!(payload.get("url").is_none());
+        assert!(!payload.to_string().contains("token"));
     }
 }

@@ -12,9 +12,11 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, MutexGuard, PoisonError,
 };
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
 const EVENT_CAPACITY: usize = 256;
+pub(crate) const CORRECTION_SUGGESTION_TTL: Duration = Duration::from_secs(10);
 
 /// Latest microphone meter sample. Updated from the audio path without locking
 /// the snapshot.
@@ -488,6 +490,18 @@ impl UiEventBus {
         });
     }
 
+    /// Peek at the pending suggestion when `id` matches (or unconditionally
+    /// when `None`) without clearing it.
+    pub fn correction_suggestion(&self, id: Option<&str>) -> Option<CorrectionSuggestion> {
+        let state = self.lock();
+        state
+            .snapshot
+            .pending_correction_suggestion
+            .as_ref()
+            .filter(|suggestion| id.is_none_or(|wanted| suggestion.id == wanted))
+            .cloned()
+    }
+
     /// Clear the pending suggestion when `id` matches (or unconditionally when
     /// `None`). Returns the suggestion that was cleared.
     pub fn clear_correction_suggestion(&self, id: Option<&str>) -> Option<CorrectionSuggestion> {
@@ -699,9 +713,30 @@ pub fn publish_settings_changed(app: &Backend) {
 }
 
 pub fn publish_correction_suggestion(app: &Backend, suggestion: CorrectionSuggestion) {
-    if let Some(bus) = bus(app) {
-        bus.publish_correction_suggestion(suggestion);
-    }
+    publish_correction_suggestion_with_ttl(app, suggestion, CORRECTION_SUGGESTION_TTL);
+}
+
+fn publish_correction_suggestion_with_ttl(
+    app: &Backend,
+    suggestion: CorrectionSuggestion,
+    ttl: Duration,
+) {
+    let Some(bus) = app.try_state::<Arc<UiEventBus>>().cloned() else {
+        return;
+    };
+    let id = suggestion.id.clone();
+    bus.publish_correction_suggestion(suggestion);
+    crate::runtime::spawn(async move {
+        tokio::time::sleep(ttl).await;
+        bus.clear_correction_suggestion(Some(&id));
+    });
+}
+
+pub(crate) fn peek_correction_suggestion(
+    app: &Backend,
+    id: Option<&str>,
+) -> Option<CorrectionSuggestion> {
+    bus(app).and_then(|bus| bus.correction_suggestion(id))
 }
 
 pub(crate) fn take_correction_suggestion(
@@ -1110,5 +1145,29 @@ mod tests {
         );
         assert!(bus.ack_window_request(2));
         assert_eq!(bus.snapshot().pending_window_request, None);
+    }
+    #[test]
+    fn correction_suggestion_expires_in_engine_without_clearing_newer_id() {
+        let app = crate::settings::backend_with_settings(crate::settings::AppSettings::default());
+        app.manage(Arc::new(UiEventBus::new()));
+        let suggestion = |id: &str| CorrectionSuggestion {
+            id: id.into(),
+            mistaken: "hand tea".into(),
+            corrected: "Handy".into(),
+            history_id: None,
+            project: None,
+        };
+        publish_correction_suggestion_with_ttl(&app, suggestion("old"), Duration::from_millis(20));
+        assert!(peek_correction_suggestion(&app, Some("old")).is_some());
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(peek_correction_suggestion(&app, Some("old")), None);
+
+        publish_correction_suggestion_with_ttl(&app, suggestion("old"), Duration::from_millis(20));
+        publish_correction_suggestion_with_ttl(&app, suggestion("new"), Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            peek_correction_suggestion(&app, Some("new")).map(|suggestion| suggestion.id),
+            Some("new".to_string())
+        );
     }
 }

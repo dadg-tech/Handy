@@ -7,6 +7,122 @@ use crate::settings::ReplacementRule;
 
 pub(crate) use handy_secrets::{hide_secrets, redact_secret_fields, restore_secrets};
 
+/// Generous raw window used before secret redaction and final snippet clipping.
+pub(crate) const MAX_CONTEXT_SOURCE_CHARS: usize = 4096;
+
+fn utf16_char_offset(value: &str, offset_utf16: usize) -> Option<usize> {
+    let mut units = 0;
+    for (index, ch) in value.chars().enumerate() {
+        if units == offset_utf16 {
+            return Some(index);
+        }
+        if units > offset_utf16 {
+            return None;
+        }
+        units += ch.len_utf16();
+    }
+    (units == offset_utf16).then(|| value.chars().count())
+}
+
+fn char_byte_offset(value: &str, char_index: usize) -> usize {
+    value
+        .char_indices()
+        .nth(char_index)
+        .map_or(value.len(), |(index, _)| index)
+}
+
+/// Extract a bounded context snippet from raw focused text or clipboard text.
+///
+/// Secrets are hidden over the whole (4096-char-bounded) source window before
+/// clipping to `max_chars`, and partial words at clip/window boundaries are
+/// dropped so a clipped credential fragment cannot leak.
+pub(crate) fn context_snippet(
+    value: &str,
+    caret_utf16: Option<usize>,
+    max_chars: usize,
+    redact_secrets: bool,
+) -> Option<String> {
+    if max_chars == 0 || value.is_empty() {
+        return None;
+    }
+    let total_chars = value.chars().count();
+    let source_len = total_chars.min(MAX_CONTEXT_SOURCE_CHARS);
+    let caret_char = caret_utf16
+        .and_then(|offset| utf16_char_offset(value, offset))
+        .unwrap_or(0)
+        .min(total_chars);
+    let source_start = if caret_utf16.is_some() {
+        let half = source_len / 2;
+        caret_char
+            .saturating_sub(half)
+            .min(total_chars.saturating_sub(source_len))
+    } else {
+        0
+    };
+    let source_end = source_start + source_len;
+    let raw_start = char_byte_offset(value, source_start);
+    let raw_end = char_byte_offset(value, source_end);
+    let raw_window = &value[raw_start..raw_end];
+    let sanitized = if redact_secrets {
+        hide_secrets(raw_window)
+    } else {
+        raw_window.to_owned()
+    };
+    let chars: Vec<char> = sanitized.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let caret_in_window = if caret_utf16.is_some() {
+        let caret = caret_char.clamp(source_start, source_end);
+        let prefix_end = char_byte_offset(value, caret);
+        let raw_prefix = &value[raw_start..prefix_end];
+        let prefix = if redact_secrets {
+            hide_secrets(raw_prefix)
+        } else {
+            raw_prefix.to_owned()
+        };
+        prefix.chars().count().min(chars.len())
+    } else {
+        0
+    };
+    let (start, end) = if chars.len() > max_chars {
+        let half = max_chars / 2;
+        let start = if caret_utf16.is_some() {
+            caret_in_window
+                .saturating_sub(half)
+                .min(chars.len() - max_chars)
+        } else {
+            0
+        };
+        (start, start + max_chars)
+    } else {
+        (0, chars.len())
+    };
+    let is_word = |ch: char| !ch.is_whitespace();
+    let mut cut_start = start > 0 && is_word(chars[start - 1]) && is_word(chars[start]);
+    let mut cut_end = end < chars.len() && is_word(chars[end - 1]) && is_word(chars[end]);
+    if start == 0 && source_start > 0 {
+        let previous_is_word = value.chars().nth(source_start - 1).is_some_and(is_word);
+        cut_start |= previous_is_word && is_word(chars[0]);
+    }
+    if end == chars.len() && source_end < total_chars {
+        let next_is_word = value.chars().nth(source_end).is_some_and(is_word);
+        cut_end |= next_is_word && is_word(chars[chars.len() - 1]);
+    }
+    let snippet: String = chars[start..end].iter().collect();
+    let mut trimmed = snippet.as_str();
+    if cut_start {
+        let whitespace = trimmed.find(char::is_whitespace)?;
+        trimmed = &trimmed[whitespace..];
+    }
+    if cut_end {
+        let whitespace = trimmed.rfind(char::is_whitespace)?;
+        trimmed = &trimmed[..whitespace];
+    }
+    let trimmed = trimmed.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod secret_tests {
     use super::*;
@@ -1369,5 +1485,56 @@ mod voice_snippet_tests {
             apply_voice_snippets("secret!", &snippets),
             ("secret!".into(), false)
         );
+    }
+}
+
+#[cfg(test)]
+mod context_snippet_tests {
+    use super::*;
+
+    #[test]
+    fn hides_secrets_before_clipping_raw_context() {
+        let filler = "word ".repeat(30);
+        let raw = format!("bearer\tAbcdefghijklmnop+/.12345-== {filler}");
+        let snippet = context_snippet(&raw, None, 80, true).expect("snippet");
+        assert!(snippet.contains("[redacted]"));
+        assert!(!snippet.contains("bearer"));
+        assert!(!snippet.contains("Abcdefghijklmnop"));
+        assert!(snippet.chars().count() <= 80);
+    }
+
+    #[test]
+    fn trims_partial_words_at_clip_boundaries() {
+        assert_eq!(
+            context_snippet("aaaa bbbb cccc dddd", None, 11, false).as_deref(),
+            Some("aaaa bbbb")
+        );
+        let text = "alpha beta gamma delta epsilon";
+        assert_eq!(
+            context_snippet(text, Some(16), 10, false).as_deref(),
+            Some("gamma")
+        );
+        assert_eq!(
+            context_snippet("alpha beta gamma", None, 10, false).as_deref(),
+            Some("alpha beta")
+        );
+    }
+
+    #[test]
+    fn large_secret_inside_generous_raw_window_is_fully_redacted() {
+        let prefix = "x ".repeat(2000);
+        let secret = "ghp_0123456789abcdefghij0123456789";
+        let raw = format!("{prefix}{secret} suffix");
+        let snippet = context_snippet(&raw, Some(4000), 500, true).expect("snippet");
+        assert!(snippet.contains("[redacted]"));
+        assert!(!snippet.contains("ghp_0123"));
+        assert!(!snippet.contains("23456789"));
+    }
+
+    #[test]
+    fn empty_and_invalid_inputs_return_none() {
+        assert_eq!(context_snippet("", None, 10, true), None);
+        assert_eq!(context_snippet("hello", None, 0, true), None);
+        assert_eq!(context_snippet("   ", None, 10, true), None);
     }
 }

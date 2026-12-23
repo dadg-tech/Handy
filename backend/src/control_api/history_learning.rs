@@ -21,6 +21,7 @@ use std::{
 };
 
 const RAM_ONLY_CORRECTIONS: &str = "Corrections cannot be learned from History in RAM-only mode.";
+const PASSIVE_CORRECTIONS_DISABLED: &str = "Passive correction learning is disabled.";
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -138,13 +139,11 @@ pub(super) async fn run(app: &Backend, request: LearningRequest) -> Result<Value
             change_learning_settings(app, |settings| undo(settings, &id))
         }
         LearningRequest::AcceptPassive { id } => {
-            if get_settings(app).privacy_mode_ram_only {
-                return Err(ApiError(409, RAM_ONLY_CORRECTIONS.into()));
-            }
-            let Some(suggestion) = crate::events::take_correction_suggestion(app, id.as_deref())
+            let Some(suggestion) = crate::events::peek_correction_suggestion(app, id.as_deref())
             else {
                 return Ok(json!(get_settings(app).learned_corrections));
             };
+            let suggestion_id = suggestion.id;
             let mistaken = term(suggestion.mistaken)?;
             let corrected = term(suggestion.corrected)?;
             if mistaken == corrected {
@@ -160,7 +159,17 @@ pub(super) async fn run(app: &Backend, request: LearningRequest) -> Result<Value
                 history_timestamp: None,
                 owns_global_item: false,
             };
-            change_learning_settings(app, move |settings| confirm(settings, item))
+            let result = change_learning_settings(app, move |settings| {
+                if settings.privacy_mode_ram_only {
+                    return Err(ApiError(409, RAM_ONLY_CORRECTIONS.into()));
+                }
+                if !settings.passive_correction_learning_enabled {
+                    return Err(ApiError(409, PASSIVE_CORRECTIONS_DISABLED.into()));
+                }
+                confirm(settings, item)
+            })?;
+            let _ = crate::events::take_correction_suggestion(app, Some(&suggestion_id));
+            Ok(result)
         }
         LearningRequest::DismissPassive { id } => {
             let _ = crate::events::take_correction_suggestion(app, id.as_deref());
@@ -546,5 +555,81 @@ mod tests {
         settings.custom_words.push("Handy".into());
         undo(&mut settings, "created").unwrap();
         assert_eq!(settings.custom_words, ["Handy"]);
+    }
+    #[tokio::test]
+    async fn passive_accept_checks_privacy_atomically_and_keeps_suggestion_on_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = crate::settings::backend_with_settings_path(
+            AppSettings::default(),
+            &directory.path().join("settings.json"),
+        );
+        app.manage(Arc::new(crate::events::UiEventBus::new()));
+        let suggestion = crate::events::CorrectionSuggestion {
+            id: "suggestion_atomic".into(),
+            mistaken: "hand tea".into(),
+            corrected: "Handy".into(),
+            history_id: None,
+            project: None,
+        };
+        crate::events::publish_correction_suggestion(&app, suggestion.clone());
+
+        crate::settings::mutate_settings(&app, |settings| {
+            settings.privacy_mode_ram_only = true;
+        });
+        let error = run(
+            &app,
+            LearningRequest::AcceptPassive {
+                id: Some("suggestion_atomic".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, 409);
+        assert!(
+            crate::events::peek_correction_suggestion(&app, Some("suggestion_atomic")).is_some()
+        );
+
+        crate::settings::mutate_settings(&app, |settings| {
+            settings.privacy_mode_ram_only = false;
+            settings.passive_correction_learning_enabled = false;
+        });
+        let error = run(
+            &app,
+            LearningRequest::AcceptPassive {
+                id: Some("suggestion_atomic".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, 409);
+        assert!(
+            crate::events::peek_correction_suggestion(&app, Some("suggestion_atomic")).is_some()
+        );
+
+        crate::settings::mutate_settings(&app, |settings| {
+            settings.passive_correction_learning_enabled = true;
+            settings
+                .replacement_rules
+                .push(crate::settings::ReplacementRule {
+                    id: "existing".into(),
+                    pattern: "hand tea".into(),
+                    replacement: "Other".into(),
+                    is_regex: false,
+                    case_sensitive: false,
+                    enabled: true,
+                });
+        });
+        let error = run(
+            &app,
+            LearningRequest::AcceptPassive {
+                id: Some("suggestion_atomic".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, 409);
+        assert!(
+            crate::events::peek_correction_suggestion(&app, Some("suggestion_atomic")).is_some()
+        );
     }
 }

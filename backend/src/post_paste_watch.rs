@@ -5,7 +5,7 @@
 //! noun or jargon term, it publishes a [`CorrectionSuggestion`] for the HUD.
 
 use crate::events::CorrectionSuggestion;
-use crate::macos_ax::PastedSpanHandle;
+use crate::macos_ax::{FocusedElementIdentity, PastedSpanHandle};
 use crate::runtime::Backend;
 use crate::settings::{get_settings, AppSettings};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SETTLE_DELAY: Duration = Duration::from_millis(150);
+const CAPTURE_RETRY_WINDOW: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 const STABLE_DURATION: Duration = Duration::from_millis(1200);
 const WATCH_DURATION: Duration = Duration::from_secs(8);
@@ -53,7 +54,12 @@ pub(crate) fn cancel(app: &Backend) {
 }
 
 /// Start watching `pasted_text` for a single localized user correction.
-pub(crate) fn start(app: Backend, pasted_text: String, project: Option<String>) {
+pub(crate) fn start(
+    app: Backend,
+    pasted_text: String,
+    project: Option<String>,
+    target: FocusedElementIdentity,
+) {
     if pasted_text.is_empty() {
         return;
     }
@@ -62,7 +68,7 @@ pub(crate) fn start(app: Backend, pasted_text: String, project: Option<String>) 
     };
     let generation = watcher.begin();
     crate::runtime::spawn(async move {
-        run_watch(app, watcher, generation, pasted_text, project).await;
+        run_watch(app, watcher, generation, pasted_text, project, target).await;
     });
 }
 
@@ -84,44 +90,47 @@ async fn run_watch(
     generation: u64,
     pasted_text: String,
     project: Option<String>,
+    target: FocusedElementIdentity,
 ) {
     if !watcher.is_current(generation) {
         return;
     }
     tokio::time::sleep(SETTLE_DELAY).await;
-    let deadline = Instant::now() + WATCH_DURATION;
+    let capture_deadline = Instant::now() + CAPTURE_RETRY_WINDOW;
 
     let handle = loop {
-        if !watcher.is_current(generation)
-            || crate::secure_input::is_enabled_now()
-            || !watch_allowed(&app)
-        {
+        if !publish_allowed(&app, &watcher, generation) {
             return;
         }
         let text = pasted_text.clone();
-        match tokio::task::spawn_blocking(move || PastedSpanHandle::capture_after_paste(&text))
-            .await
+        let expected = target.clone();
+        match tokio::task::spawn_blocking(move || {
+            PastedSpanHandle::capture_after_paste(&text, &expected)
+        })
+        .await
         {
             Ok(Some(handle)) => break Arc::new(handle),
             _ => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= capture_deadline {
                     return;
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                tokio::time::sleep(
+                    POLL_INTERVAL.min(capture_deadline.saturating_duration_since(now)),
+                )
+                .await;
             }
         }
     };
 
     let baseline = handle.value().to_owned();
+    let deadline = Instant::now() + WATCH_DURATION;
     let mut last_changed: Option<String> = None;
     let mut changed_at: Option<Instant> = None;
     let mut evaluated: Option<String> = None;
 
     loop {
-        if !watcher.is_current(generation)
-            || crate::secure_input::is_enabled_now()
-            || !watch_allowed(&app)
-        {
+        if !publish_allowed(&app, &watcher, generation) {
             return;
         }
         let reader = Arc::clone(&handle);
@@ -138,26 +147,31 @@ async fn run_watch(
             changed_at = Some(now);
         }
 
-        let stable = last_changed.as_ref().is_some_and(|value| {
-            changed_at.is_some_and(|at| now.saturating_duration_since(at) >= STABLE_DURATION)
-                && evaluated.as_deref() != Some(value.as_str())
-        });
-        if stable {
+        if is_stable_change(
+            last_changed.as_deref(),
+            changed_at,
+            evaluated.as_deref(),
+            now,
+        ) {
             if let Some(value) = last_changed.clone() {
                 evaluated = Some(value.clone());
-                if evaluate_and_publish(&app, &handle, &baseline, &value, project.as_deref()) {
+                if evaluate_and_publish(
+                    &app,
+                    &watcher,
+                    generation,
+                    &handle,
+                    &baseline,
+                    &value,
+                    project.as_deref(),
+                ) {
                     return;
                 }
             }
         }
 
         if now >= deadline {
-            if let Some(value) = last_changed.clone() {
-                if evaluated.as_deref() != Some(value.as_str()) {
-                    let _ =
-                        evaluate_and_publish(&app, &handle, &baseline, &value, project.as_deref());
-                }
-            }
+            // An edit that never satisfied the stability window is not a
+            // deliberate correction; never publish it at the deadline.
             return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -165,14 +179,33 @@ async fn run_watch(
     }
 }
 
+fn is_stable_change(
+    last_changed: Option<&str>,
+    changed_at: Option<Instant>,
+    evaluated: Option<&str>,
+    now: Instant,
+) -> bool {
+    last_changed.is_some_and(|value| {
+        changed_at.is_some_and(|at| now.saturating_duration_since(at) >= STABLE_DURATION)
+            && evaluated != Some(value)
+    })
+}
+
+fn publish_allowed(app: &Backend, watcher: &PostPasteWatcher, generation: u64) -> bool {
+    watcher.is_current(generation) && !crate::secure_input::is_enabled_now() && watch_allowed(app)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn evaluate_and_publish(
     app: &Backend,
+    watcher: &PostPasteWatcher,
+    generation: u64,
     handle: &PastedSpanHandle,
     baseline: &str,
     current: &str,
     project: Option<&str>,
 ) -> bool {
-    if !watch_allowed(app) {
+    if !publish_allowed(app, watcher, generation) {
         return false;
     }
     let Some((original_span, edited_span)) =
@@ -303,10 +336,240 @@ fn detect_correction(original_span: &str, edited_span: &str) -> Option<DetectedC
     if normalized > MAX_NORMALIZED_EDIT_DISTANCE {
         return None;
     }
+    if !is_strong_correction(
+        &mistaken,
+        &corrected,
+        original_changed.len(),
+        edited_changed.len(),
+    ) {
+        return None;
+    }
     Some(DetectedCorrection {
         mistaken,
         corrected,
     })
+}
+
+const STOPWORDS: &[&str] = &[
+    "a",
+    "about",
+    "after",
+    "all",
+    "also",
+    "am",
+    "an",
+    "and",
+    "another",
+    "any",
+    "are",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "before",
+    "being",
+    "between",
+    "both",
+    "but",
+    "by",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "doing",
+    "done",
+    "down",
+    "each",
+    "every",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "having",
+    "he",
+    "her",
+    "hers",
+    "him",
+    "his",
+    "how",
+    "i",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "just",
+    "like",
+    "many",
+    "may",
+    "me",
+    "might",
+    "mine",
+    "more",
+    "most",
+    "much",
+    "must",
+    "my",
+    "no",
+    "nor",
+    "not",
+    "now",
+    "of",
+    "off",
+    "on",
+    "once",
+    "one",
+    "only",
+    "onto",
+    "or",
+    "other",
+    "our",
+    "ours",
+    "out",
+    "over",
+    "own",
+    "please",
+    "same",
+    "shall",
+    "she",
+    "should",
+    "so",
+    "some",
+    "such",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "to",
+    "today",
+    "tomorrow",
+    "too",
+    "two",
+    "under",
+    "until",
+    "up",
+    "us",
+    "very",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "whose",
+    "why",
+    "will",
+    "with",
+    "would",
+    "yes",
+    "yet",
+    "yesterday",
+    "you",
+    "your",
+    "yours",
+    "want",
+    "need",
+    "make",
+    "get",
+    "take",
+    "give",
+    "go",
+    "come",
+    "see",
+    "look",
+    "think",
+    "know",
+    "say",
+    "tell",
+    "use",
+    "affect",
+    "effect",
+    "accept",
+    "except",
+    "advice",
+    "advise",
+    "lose",
+    "loose",
+    "weather",
+    "whether",
+    "quiet",
+    "quite",
+];
+
+fn is_contraction_change(mistaken: &str, corrected: &str) -> bool {
+    [mistaken, corrected]
+        .iter()
+        .any(|term| term.contains('\'') || term.contains('’'))
+}
+
+fn is_code_like(term: &str) -> bool {
+    let chars: Vec<char> = term.chars().collect();
+    let letters: Vec<char> = chars
+        .iter()
+        .copied()
+        .filter(|ch| ch.is_alphabetic())
+        .collect();
+    if letters.is_empty() {
+        return false;
+    }
+    let has_underscore =
+        chars.len() >= 3 && chars.contains(&'_') && chars.iter().any(|ch| ch.is_alphanumeric());
+    let all_caps = letters.len() >= 2
+        && letters.iter().all(|ch| ch.is_uppercase())
+        && chars
+            .iter()
+            .all(|ch| ch.is_uppercase() || ch.is_numeric() || *ch == '_');
+    let has_internal_upper = chars
+        .windows(2)
+        .any(|pair| pair[0].is_lowercase() && pair[1].is_uppercase());
+    has_underscore || all_caps || has_internal_upper
+}
+
+fn is_strong_correction(
+    mistaken: &str,
+    corrected: &str,
+    original_tokens: usize,
+    edited_tokens: usize,
+) -> bool {
+    if is_contraction_change(mistaken, corrected) {
+        return false;
+    }
+    let mistaken_lower = mistaken.to_lowercase();
+    let corrected_lower = corrected.to_lowercase();
+    let casing_only = mistaken_lower == corrected_lower;
+    if !casing_only
+        && STOPWORDS.contains(&mistaken_lower.as_str())
+        && STOPWORDS.contains(&corrected_lower.as_str())
+    {
+        return false;
+    }
+    if casing_only {
+        return true;
+    }
+    if original_tokens != edited_tokens {
+        return true;
+    }
+    if is_code_like(corrected) || is_code_like(mistaken) {
+        return true;
+    }
+    mistaken.chars().count() >= 4 && corrected.chars().count() >= 4
 }
 
 fn trim_outer_punctuation(value: &str) -> String {
@@ -524,5 +787,115 @@ mod tests {
         assert!((normalized_edit_distance("handy", "Handy") - 0.0).abs() < f32::EPSILON);
         assert!(normalized_edit_distance("hand tea", "Handy") <= MAX_NORMALIZED_EDIT_DISTANCE);
         assert!(normalized_edit_distance("hello", "world") > MAX_NORMALIZED_EDIT_DISTANCE);
+    }
+    #[test]
+    fn rejects_contractions_and_stopword_to_stopword_swaps() {
+        for (before, after) in [
+            ("I can help", "I can't help"),
+            ("do it", "don't it"),
+            ("it works", "it's works"),
+            ("I think", "I'm think"),
+            ("then go", "than go"),
+            ("there car", "their car"),
+            ("your welcome", "you're welcome"),
+            ("its here", "it's here"),
+            ("to much", "too much"),
+            ("I want this", "I need this"),
+            ("can affect it", "can effect it"),
+            ("a quite room", "a quiet room"),
+        ] {
+            assert_eq!(
+                detect_correction(before, after),
+                None,
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_strong_corrections_casing_code_merges_and_nontrivial_typos() {
+        for (before, after, mistaken, corrected) in [
+            ("use handy", "use Handy", "handy", "Handy"),
+            (
+                "use getuserprofile",
+                "use getUserProfile",
+                "getuserprofile",
+                "getUserProfile",
+            ),
+            (
+                "try httpserver",
+                "try HTTPServer",
+                "httpserver",
+                "HTTPServer",
+            ),
+            ("open foobar", "open foo_bar", "foobar", "foo_bar"),
+            ("run kube ctl", "run kubectl", "kube ctl", "kubectl"),
+            ("run kubectl", "run kube ctl", "kubectl", "kube ctl"),
+            ("use kubernets", "use kubernetes", "kubernets", "kubernetes"),
+            ("use httpx", "use HTTP2", "httpx", "HTTP2"),
+        ] {
+            if before == after {
+                assert_eq!(detect_correction(before, after), None);
+                continue;
+            }
+            let detected = detect_correction(before, after).expect("expected strong correction");
+            assert_eq!(detected.mistaken, mistaken);
+            assert_eq!(detected.corrected, corrected);
+        }
+        assert_eq!(
+            detect_correction("use foo", "use bar"),
+            None,
+            "short non-trivial semantic swap rejected"
+        );
+    }
+
+    #[test]
+    fn deadline_never_publishes_an_unstable_edit() {
+        let changed_at = Instant::now();
+        let now = changed_at + Duration::from_millis(500);
+        assert!(!is_stable_change(
+            Some("current"),
+            Some(changed_at),
+            None,
+            now
+        ));
+        let later = changed_at + STABLE_DURATION;
+        assert!(is_stable_change(
+            Some("current"),
+            Some(changed_at),
+            None,
+            later
+        ));
+        assert!(!is_stable_change(
+            Some("current"),
+            Some(changed_at),
+            Some("current"),
+            later
+        ));
+        assert!(!is_stable_change(None, None, None, later));
+    }
+
+    #[test]
+    fn publish_requires_current_generation_privacy_and_passive_enabled() {
+        let app = crate::settings::backend_with_settings(AppSettings::default());
+        let watcher = PostPasteWatcher::new();
+        let generation = watcher.begin();
+        assert!(publish_allowed(&app, &watcher, generation));
+        assert!(!publish_allowed(&app, &watcher, generation + 1));
+
+        watcher.cancel();
+        assert!(!publish_allowed(&app, &watcher, generation));
+
+        let watcher = PostPasteWatcher::new();
+        let generation = watcher.begin();
+        crate::settings::mutate_settings(&app, |settings| {
+            settings.privacy_mode_ram_only = true;
+        });
+        assert!(!publish_allowed(&app, &watcher, generation));
+        crate::settings::mutate_settings(&app, |settings| {
+            settings.privacy_mode_ram_only = false;
+            settings.passive_correction_learning_enabled = false;
+        });
+        assert!(!publish_allowed(&app, &watcher, generation));
     }
 }
