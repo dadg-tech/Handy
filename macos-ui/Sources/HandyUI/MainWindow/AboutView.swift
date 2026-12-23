@@ -86,21 +86,12 @@ struct AboutView: View {
     private var appIcon: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            RoseGlass.deepRose.opacity(0.95),
-                            RoseGlass.deepRose.opacity(0.65),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
+                .fill(RosePalette.color(0xA3DFEF))
                 .frame(width: 96, height: 96)
                 .shadow(color: Color.black.opacity(0.16), radius: 12, x: 0, y: 6)
             Image(systemName: "waveform")
                 .font(.system(size: 40, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(RosePalette.color(0x092F43))
                 .accessibilityHidden(true)
         }
         .accessibilityLabel(t("Handy app icon"))

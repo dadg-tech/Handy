@@ -557,13 +557,13 @@ struct VoiceModeView: View {
                     Button(t("Stop")) {
                         Task { await model.stop(client: client) }
                     }
-                    .buttonStyle(RosePillButtonStyle(tone: .rose, glass: true))
+                    .buttonStyle(RosePillButtonStyle(tone: .rose))
                     .disabled(model.busy)
                 } else {
                     Button(t("Start")) {
                         Task { await model.start(client: client) }
                     }
-                    .buttonStyle(RosePillButtonStyle(tone: .rose, glass: true))
+                    .buttonStyle(RosePillButtonStyle(tone: .rose))
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.busy)
                 }
