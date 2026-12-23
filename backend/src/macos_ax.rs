@@ -41,9 +41,45 @@ fn utf16_byte_offset(value: &str, offset: usize) -> Option<usize> {
 
 #[cfg(target_os = "macos")]
 pub(crate) use platform::{
-    focused_element_identity, read_selected_text, replace_selected_text,
+    focused_element_identity, read_focused_text_snippet, read_selected_text, replace_selected_text,
     replace_trailing_text_at_caret, CommandTarget,
 };
+
+#[cfg(any(target_os = "macos", test))]
+fn snippet_around_caret(
+    value: &str,
+    caret_utf16: Option<usize>,
+    max_chars: usize,
+) -> Option<String> {
+    if max_chars == 0 || value.is_empty() {
+        return None;
+    }
+    let char_count = value.chars().count();
+    if char_count <= max_chars {
+        let trimmed = value.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let caret_char = caret_utf16
+        .and_then(|offset| utf16_byte_offset(value, offset))
+        .map(|byte| value[..byte].chars().count())
+        .unwrap_or(0)
+        .min(char_count);
+    let half = max_chars / 2;
+    let max_start = char_count.saturating_sub(max_chars);
+    let start = caret_char.saturating_sub(half).min(max_start);
+    let start_byte = value
+        .char_indices()
+        .nth(start)
+        .map_or(value.len(), |(index, _)| index);
+    let snippet: String = value[start_byte..].chars().take(max_chars).collect();
+    let trimmed = snippet.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_focused_text_snippet(_: usize) -> Option<String> {
+    None
+}
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn read_selected_text() -> Option<String> {
@@ -73,7 +109,8 @@ pub(crate) fn replace_trailing_text_at_caret(
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{
-        utf16_byte_offset, verify_trailing_utf16_range, AxReplaceOutcome, FocusedElementIdentity,
+        snippet_around_caret, utf16_byte_offset, verify_trailing_utf16_range, AxReplaceOutcome,
+        FocusedElementIdentity,
     };
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSString;
@@ -482,6 +519,27 @@ mod platform {
         element.text(SELECTED_TEXT)
     }
 
+    pub(crate) fn read_focused_text_snippet(max_chars: usize) -> Option<String> {
+        if max_chars == 0 || crate::secure_input::is_enabled_now() {
+            return None;
+        }
+        let element = Element::focused()?;
+        if !element.allows_text_replacement() {
+            return None;
+        }
+        if let Some(selected) = element
+            .text(SELECTED_TEXT)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return snippet_around_caret(&selected, None, max_chars);
+        }
+        let value = element.text(VALUE)?;
+        let caret = element
+            .range()
+            .and_then(|range| usize::try_from(range.location).ok());
+        snippet_around_caret(&value, caret, max_chars)
+    }
+
     pub(crate) fn replace_selected_text(
         expected_selected: &str,
         new_text: &str,
@@ -627,7 +685,7 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use super::verify_trailing_utf16_range as verify;
+    use super::{snippet_around_caret, verify_trailing_utf16_range as verify};
 
     #[test]
     fn matches_exact_text_before_caret() {
@@ -652,5 +710,25 @@ mod tests {
         assert_eq!(verify("draft", 6, "draft"), None);
         assert_eq!(verify("draft", usize::MAX, "draft"), None);
         assert_eq!(verify("draft", 0, ""), Some((0, 0)));
+    }
+
+    #[test]
+    fn focused_text_snippet_is_bounded_around_caret() {
+        let text = "alpha beta gamma delta epsilon";
+        assert_eq!(
+            snippet_around_caret(text, Some(0), 10).as_deref(),
+            Some("alpha beta")
+        );
+        assert_eq!(
+            snippet_around_caret(text, Some(16), 10).as_deref(),
+            Some("gamma delt")
+        );
+        assert_eq!(snippet_around_caret(text, None, 500).as_deref(), Some(text));
+        assert_eq!(snippet_around_caret("   ", None, 10), None);
+        assert_eq!(snippet_around_caret(text, None, 0), None);
+        assert_eq!(
+            snippet_around_caret("привет мир", Some(6), 6).as_deref(),
+            Some("вет ми")
+        );
     }
 }

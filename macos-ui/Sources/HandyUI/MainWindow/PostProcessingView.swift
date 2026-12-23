@@ -162,6 +162,16 @@ final class PostProcessingState {
         }
     }
 
+    // MARK: - Screen and clipboard context
+
+    func setIncludeScreenContext(_ enabled: Bool, client: ControlApiClient) async {
+        _ = await apply(["include_screen_context": .bool(enabled)], client: client)
+    }
+
+    func setIncludeClipboardContext(_ enabled: Bool, client: ControlApiClient) async {
+        _ = await apply(["include_clipboard_context": .bool(enabled)], client: client)
+    }
+
     // MARK: - Prompts
 
     func selectPrompt(_ id: String, client: ControlApiClient) async {
@@ -282,6 +292,7 @@ struct PostProcessingView: View {
             }
             RoseSettingsPage {
                 postProcessingSection
+                screenContextSection
                 promptsSection
                 DictationSettingsView(state: dictationSettings, client: client, section: .postProcessing)
                 nativeEditorSection
@@ -397,6 +408,45 @@ struct PostProcessingView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    // MARK: - Screen and clipboard context
+
+    private var screenContextSection: some View {
+        RoseSectionCard {
+            RoseToggleRow(
+                title: t("Include Visible Text Context"),
+                isOn: includeScreenContextBinding
+            )
+            RoseToggleRow(
+                title: t("Include Clipboard Context"),
+                isOn: includeClipboardContextBinding
+            )
+        } header: {
+            Text(t("Screen and Clipboard Context"))
+        } footer: {
+            Text(t("When enabled, bounded visible focused text and/or plain-text clipboard content is sent with post-processing context and used for local dictation vocabulary hints. Secure input and password fields are never read."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var includeScreenContextBinding: Binding<Bool> {
+        Binding(
+            get: { state.settings?.includeScreenContext ?? false },
+            set: { value in
+                Task { await state.setIncludeScreenContext(value, client: client) }
+            }
+        )
+    }
+
+    private var includeClipboardContextBinding: Binding<Bool> {
+        Binding(
+            get: { state.settings?.includeClipboardContext ?? false },
+            set: { value in
+                Task { await state.setIncludeClipboardContext(value, client: client) }
+            }
+        )
     }
 
     private var currentModel: String {

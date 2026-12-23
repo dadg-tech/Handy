@@ -325,6 +325,229 @@ fn compact_context(text: &str, limit: usize) -> String {
         .collect()
 }
 
+const CAPITALIZED_STOPWORDS: &[&str] = &[
+    "about",
+    "add",
+    "after",
+    "again",
+    "also",
+    "and",
+    "another",
+    "any",
+    "are",
+    "avoid",
+    "because",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "both",
+    "but",
+    "call",
+    "can",
+    "check",
+    "click",
+    "could",
+    "create",
+    "delete",
+    "exclude",
+    "get",
+    "include",
+    "keep",
+    "note",
+    "open",
+    "return",
+    "run",
+    "send",
+    "set",
+    "show",
+    "start",
+    "stop",
+    "update",
+    "use",
+    "did",
+    "does",
+    "doing",
+    "done",
+    "down",
+    "each",
+    "every",
+    "for",
+    "from",
+    "further",
+    "had",
+    "has",
+    "have",
+    "having",
+    "here",
+    "how",
+    "into",
+    "its",
+    "just",
+    "like",
+    "make",
+    "many",
+    "more",
+    "most",
+    "much",
+    "must",
+    "need",
+    "not",
+    "now",
+    "off",
+    "once",
+    "only",
+    "other",
+    "our",
+    "out",
+    "over",
+    "own",
+    "please",
+    "same",
+    "should",
+    "some",
+    "such",
+    "than",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "today",
+    "tomorrow",
+    "too",
+    "under",
+    "until",
+    "very",
+    "want",
+    "was",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "why",
+    "will",
+    "with",
+    "would",
+    "yes",
+    "yet",
+    "you",
+    "your",
+    "yesterday",
+];
+
+fn is_high_signal_term(token: &str) -> bool {
+    let len = token.chars().count();
+    if !(2..=64).contains(&len) || !token.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    if token.contains('_') {
+        return len >= 3 && token.chars().any(|ch| ch.is_alphanumeric());
+    }
+    let chars: Vec<char> = token.chars().collect();
+    let letters: Vec<char> = chars
+        .iter()
+        .copied()
+        .filter(|ch| ch.is_alphabetic())
+        .collect();
+    let is_all_caps = letters.len() >= 2
+        && letters.iter().all(|ch| ch.is_uppercase())
+        && chars.iter().all(|ch| ch.is_uppercase() || ch.is_numeric());
+    if is_all_caps {
+        return true;
+    }
+    if chars
+        .windows(2)
+        .any(|pair| pair[0].is_lowercase() && pair[1].is_uppercase())
+    {
+        return true;
+    }
+    let first_upper = chars[0].is_uppercase();
+    let rest_lower = chars[1..].iter().all(|ch| !ch.is_uppercase());
+    if first_upper && rest_lower && len >= 3 {
+        let lower: String = token.chars().flat_map(char::to_lowercase).collect();
+        return !CAPITALIZED_STOPWORDS.contains(&lower.as_str());
+    }
+    if first_upper
+        && chars.iter().filter(|ch| ch.is_uppercase()).count() >= 2
+        && chars.iter().any(|ch| ch.is_lowercase())
+    {
+        return true;
+    }
+    false
+}
+
+fn high_signal_terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut token = String::new();
+    let flush = |token: &mut String,
+                 terms: &mut Vec<String>,
+                 seen: &mut std::collections::HashSet<String>| {
+        let trimmed = token.trim_matches('_');
+        if is_high_signal_term(trimmed) && seen.insert(trimmed.to_lowercase()) {
+            terms.push(trimmed.to_owned());
+        }
+        token.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            token.push(ch);
+        } else {
+            flush(&mut token, &mut terms, &mut seen);
+        }
+    }
+    flush(&mut token, &mut terms, &mut seen);
+    terms
+}
+
+pub(crate) fn extract_high_signal_terms(text: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut terms = high_signal_terms(text);
+    terms.truncate(limit);
+    terms
+}
+
+fn append_context_vocabulary(
+    words: &mut Vec<String>,
+    visible_text: Option<&str>,
+    clipboard: Option<&str>,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    let mut seen: std::collections::HashSet<String> = words
+        .iter()
+        .map(|word| word.trim().to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut added = 0;
+    for text in [visible_text, clipboard].into_iter().flatten() {
+        for term in high_signal_terms(text) {
+            if added >= limit {
+                return;
+            }
+            if seen.insert(term.to_lowercase()) {
+                words.push(term);
+                added += 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 fn build_contextual_user_message(
     transcription: &str,
@@ -349,12 +572,15 @@ pub(crate) fn build_contextual_message(
     };
     let mut context = serde_json::Map::new();
     if let Some(app) = app_ctx {
-        for (key, value) in [
-            ("app", app.app_name.as_deref()),
-            ("window", app.window_title.as_deref()),
+        for (key, value, limit) in [
+            ("app", app.app_name.as_deref(), 120),
+            ("window", app.window_title.as_deref(), 120),
+            ("domain", app.domain.as_deref(), 120),
+            ("visible_text", app.visible_text.as_deref(), 500),
+            ("clipboard", app.clipboard.as_deref(), 400),
         ] {
             if let Some(value) = value {
-                let value = compact(value, 120);
+                let value = compact(value, limit);
                 if !value.is_empty() {
                     context.insert(key.into(), value.into());
                 }
@@ -1186,7 +1412,7 @@ impl ShortcutAction for TranscribeAction {
         let mut app_context = if edit_start.is_some() {
             crate::app_context::active_edit_context()
         } else {
-            crate::app_context::active_app_context_fast()
+            crate::app_context::active_app_context()
         };
         let profile = base_settings
             .app_profiles_enabled
@@ -1209,6 +1435,24 @@ impl ShortcutAction for TranscribeAction {
                 crate::history_learning::apply_project_vocabulary(&mut settings, &document);
             }
         }
+        if edit_start.is_none()
+            && (settings.include_screen_context || settings.include_clipboard_context)
+        {
+            if !crate::secure_input::is_enabled_now() {
+                if settings.include_screen_context {
+                    app_context.visible_text = crate::macos_ax::read_focused_text_snippet(500);
+                }
+                if settings.include_clipboard_context {
+                    app_context.clipboard = crate::clipboard::read_clipboard_text(400);
+                }
+            }
+            append_context_vocabulary(
+                &mut settings.custom_words,
+                app_context.visible_text.as_deref(),
+                app_context.clipboard.as_deref(),
+                24,
+            );
+        }
         let http = settings.uses_http_stt();
         let selected_model = &settings.selected_model;
         if !http {
@@ -1230,7 +1474,7 @@ impl ShortcutAction for TranscribeAction {
         let kickoff_elapsed = kickoff_started.elapsed();
         let command_target = if settings.voice_commands_enabled && edit_start.is_none() {
             CommandTarget::capture()
-                .filter(|_| app_context == crate::app_context::active_app_context_fast())
+                .filter(|_| app_context == crate::app_context::active_app_context())
         } else {
             None
         };
@@ -3087,5 +3331,86 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    #[test]
+    fn extracts_high_signal_technical_terms_and_proper_nouns() {
+        let text = "Use Handy with GitHub API and getUserProfile from foo_bar in HTTPServer. \
+                    The Kubernetes docs mention HTTP2 and openAI. with from the";
+        let terms = super::extract_high_signal_terms(text, 24);
+        for expected in [
+            "Handy",
+            "GitHub",
+            "API",
+            "getUserProfile",
+            "foo_bar",
+            "HTTPServer",
+            "Kubernetes",
+            "HTTP2",
+            "openAI",
+        ] {
+            assert!(
+                terms.iter().any(|term| term == expected),
+                "missing {expected}: {terms:?}"
+            );
+        }
+        assert!(!terms
+            .iter()
+            .any(|term| matches!(term.as_str(), "Use" | "The" | "with" | "from")));
+        assert_eq!(super::extract_high_signal_terms(text, 3), terms[..3]);
+        assert!(super::extract_high_signal_terms("one two three", 24).is_empty());
+    }
+
+    #[test]
+    fn appends_deduplicated_context_vocabulary_up_to_limit() {
+        let mut words = vec!["Handy".to_string()];
+        super::append_context_vocabulary(
+            &mut words,
+            Some("handy GitHub API Kubernetes"),
+            Some("GitHub HttpsServer foo_bar"),
+            4,
+        );
+        assert_eq!(
+            words,
+            vec![
+                "Handy".to_string(),
+                "GitHub".to_string(),
+                "API".to_string(),
+                "Kubernetes".to_string(),
+                "HttpsServer".to_string(),
+            ]
+        );
+        let mut existing = vec!["Rust".to_string()];
+        super::append_context_vocabulary(&mut existing, Some("Rust rust RUST"), None, 24);
+        assert_eq!(existing, vec!["Rust".to_string()]);
+    }
+
+    #[test]
+    fn contextual_json_includes_domain_screen_and_clipboard_with_redaction() {
+        let secret = "bearer\tAbcdefghijklmnop+/12345==";
+        let app = crate::app_context::ActiveAppContext {
+            app_name: Some("Safari".into()),
+            domain: Some("github.com".into()),
+            url: Some("https://github.com/org/repo".into()),
+            visible_text: Some("bearer\tAbcdefghijklmnop+/12345==  function foo_bar".into()),
+            clipboard: Some(format!("{secret} Kubernetes GitHub API")),
+            ..Default::default()
+        };
+        let user = super::build_contextual_message("target", Some(&app), &[], true);
+        let (context, target) = user.split_once("\n</context>\n\n").unwrap();
+        let context: serde_json::Value =
+            serde_json::from_str(context.strip_prefix("<context>\n").unwrap()).unwrap();
+        assert_eq!(context["app"], "Safari");
+        assert_eq!(context["domain"], "github.com");
+        let visible = context["visible_text"].as_str().unwrap();
+        assert!(visible.contains("foo_bar"));
+        assert!(visible.contains("[redacted]"));
+        assert!(!visible.contains("Abcdefghijklmnop"));
+        let clipboard = context["clipboard"].as_str().unwrap();
+        assert!(clipboard.contains("Kubernetes GitHub API"));
+        assert!(clipboard.contains("[redacted]"));
+        assert!(!clipboard.contains("bearer"));
+        assert_eq!(target, "<transcription>\ntarget\n</transcription>");
+        assert_eq!(context.get("url"), None);
     }
 }

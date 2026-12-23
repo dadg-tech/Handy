@@ -394,6 +394,9 @@ pub struct AppProfile {
     pub app_bundle_ids: Vec<String>,
     #[serde(default)]
     pub app_name_patterns: Vec<String>,
+    /// Browser host patterns (e.g. `github.com`, `mail.google.com`, `*.example.com`).
+    #[serde(default)]
+    pub domain_patterns: Vec<String>,
     #[serde(default)]
     pub selected_language: Option<String>,
     #[serde(default)]
@@ -418,6 +421,10 @@ pub struct AppProfile {
     pub context_aware_post_processing: Option<bool>,
     #[serde(default)]
     pub include_recent_history_context: Option<bool>,
+    #[serde(default)]
+    pub include_screen_context: Option<bool>,
+    #[serde(default)]
+    pub include_clipboard_context: Option<bool>,
     #[serde(default)]
     pub voice_commands_enabled: Option<bool>,
 }
@@ -582,6 +589,14 @@ pub struct AppSettings {
     pub context_aware_post_processing: bool,
     #[serde(default)]
     pub include_recent_history_context: bool,
+    /// Opt-in: include bounded visible focused text in post-processing context
+    /// and derived vocabulary hints for the local STT session.
+    #[serde(default)]
+    pub include_screen_context: bool,
+    /// Opt-in: include bounded plain-text clipboard content in post-processing
+    /// context and derived vocabulary hints for the local STT session.
+    #[serde(default)]
+    pub include_clipboard_context: bool,
     #[serde(default)]
     pub mid_recording_partial_send: bool,
     #[serde(default = "default_partial_send_pause_ms")]
@@ -1283,6 +1298,8 @@ pub fn get_default_settings() -> AppSettings {
         edit_mode_prompt: default_edit_mode_prompt(),
         context_aware_post_processing: false,
         include_recent_history_context: false,
+        include_screen_context: false,
+        include_clipboard_context: false,
         mid_recording_partial_send: false,
         partial_send_pause_ms: default_partial_send_pause_ms(),
         privacy_mode_ram_only: false,

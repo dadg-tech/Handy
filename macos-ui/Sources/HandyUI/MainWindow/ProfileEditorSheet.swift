@@ -14,6 +14,7 @@ struct ProfileEditorSheet: View {
                     textRow("Name", $state.profileDraft.name)
                     textRow("Bundle IDs (comma separated)", $state.profileBundleIdsDraft)
                     textRow("App Name Patterns (comma separated)", $state.profileAppPatternsDraft)
+                    textRow("Domains (comma separated)", $state.profileDomainPatternsDraft)
                 }
                 RoseSectionCard(t("Dictation")) {
                     RoseMenuPickerRow(t("Transcription Model"), selection: $state.profileDraft.selectedModel) {
@@ -56,6 +57,8 @@ struct ProfileEditorSheet: View {
                     privacyRow("Redact secrets before sending to LLM", $state.profileDraft.redactSecretsBeforeLlm, restrictiveValue: true)
                     privacyRow("Exclude app and window context", $state.profileDraft.contextAwarePostProcessing, restrictiveValue: false)
                     privacyRow("Exclude recent dictation context", $state.profileDraft.includeRecentHistoryContext, restrictiveValue: false)
+                    privacyRow("Exclude visible text context", $state.profileDraft.includeScreenContext, restrictiveValue: false)
+                    privacyRow("Exclude clipboard context", $state.profileDraft.includeClipboardContext, restrictiveValue: false)
                 }
             }
             .frame(minHeight: 400, idealHeight: 520)

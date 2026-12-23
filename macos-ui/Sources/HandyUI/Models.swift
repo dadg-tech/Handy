@@ -500,6 +500,7 @@ struct AppProfile: Codable, Equatable, Sendable, Identifiable {
     var enabled: Bool
     var appBundleIds: [String]
     var appNamePatterns: [String]
+    var domainPatterns: [String]
     var selectedLanguage: String?
     var postProcessEnabled: Bool?
     var postProcessPromptId: String?
@@ -512,12 +513,15 @@ struct AppProfile: Codable, Equatable, Sendable, Identifiable {
     var redactSecretsBeforeLlm: Bool?
     var contextAwarePostProcessing: Bool?
     var includeRecentHistoryContext: Bool?
+    var includeScreenContext: Bool?
+    var includeClipboardContext: Bool?
     var voiceCommandsEnabled: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, name, enabled
         case appBundleIds = "app_bundle_ids"
         case appNamePatterns = "app_name_patterns"
+        case domainPatterns = "domain_patterns"
         case selectedLanguage = "selected_language"
         case postProcessEnabled = "post_process_enabled"
         case postProcessPromptId = "post_process_prompt_id"
@@ -530,15 +534,24 @@ struct AppProfile: Codable, Equatable, Sendable, Identifiable {
         case redactSecretsBeforeLlm = "redact_secrets_before_llm"
         case contextAwarePostProcessing = "context_aware_post_processing"
         case includeRecentHistoryContext = "include_recent_history_context"
+        case includeScreenContext = "include_screen_context"
+        case includeClipboardContext = "include_clipboard_context"
         case voiceCommandsEnabled = "voice_commands_enabled"
     }
 
-    init(id: String, name: String, appBundleIds: [String] = [], appNamePatterns: [String] = []) {
+    init(
+        id: String,
+        name: String,
+        appBundleIds: [String] = [],
+        appNamePatterns: [String] = [],
+        domainPatterns: [String] = []
+    ) {
         self.id = id
         self.name = name
         self.enabled = true
         self.appBundleIds = appBundleIds
         self.appNamePatterns = appNamePatterns
+        self.domainPatterns = domainPatterns
         self.customWords = []
     }
 
@@ -549,6 +562,7 @@ struct AppProfile: Codable, Equatable, Sendable, Identifiable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         appBundleIds = try container.decodeIfPresent([String].self, forKey: .appBundleIds) ?? []
         appNamePatterns = try container.decodeIfPresent([String].self, forKey: .appNamePatterns) ?? []
+        domainPatterns = try container.decodeIfPresent([String].self, forKey: .domainPatterns) ?? []
         selectedLanguage = try container.decodeIfPresent(String.self, forKey: .selectedLanguage)
         postProcessEnabled = try container.decodeIfPresent(Bool.self, forKey: .postProcessEnabled)
         postProcessPromptId = try container.decodeIfPresent(String.self, forKey: .postProcessPromptId)
@@ -561,6 +575,8 @@ struct AppProfile: Codable, Equatable, Sendable, Identifiable {
         redactSecretsBeforeLlm = try container.decodeIfPresent(Bool.self, forKey: .redactSecretsBeforeLlm)
         contextAwarePostProcessing = try container.decodeIfPresent(Bool.self, forKey: .contextAwarePostProcessing)
         includeRecentHistoryContext = try container.decodeIfPresent(Bool.self, forKey: .includeRecentHistoryContext)
+        includeScreenContext = try container.decodeIfPresent(Bool.self, forKey: .includeScreenContext)
+        includeClipboardContext = try container.decodeIfPresent(Bool.self, forKey: .includeClipboardContext)
         voiceCommandsEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceCommandsEnabled)
     }
 }
@@ -982,11 +998,15 @@ struct ApiErrorBody: Codable, Equatable, Sendable {
 struct ActiveAppResponse: Codable, Equatable, Sendable {
     var bundleId: String?
     var appName: String?
+    var url: String?
+    var domain: String?
     var matchedProfileId: String?
 
     enum CodingKeys: String, CodingKey {
         case bundleId = "bundle_id"
         case appName = "app_name"
+        case url
+        case domain
         case matchedProfileId = "matched_profile_id"
     }
 }

@@ -34,6 +34,7 @@ fn tools() -> Vec<Tool> {
             "id":{"type":"string"}, "name":{"type":"string"}, "enabled":{"type":"boolean","default":true},
             "app_bundle_ids":{"type":"array","items":{"type":"string"}},
             "app_name_patterns":{"type":"array","items":{"type":"string"}},
+            "domain_patterns":{"type":"array","items":{"type":"string"}},
             "selected_language":{"type":["string","null"]},
             "post_process_enabled":{"type":["boolean","null"]},
             "post_process_prompt_id":{"type":["string","null"]},
@@ -46,6 +47,8 @@ fn tools() -> Vec<Tool> {
             "redact_secrets_before_llm":{"type":["boolean","null"]},
             "context_aware_post_processing":{"type":["boolean","null"]},
             "include_recent_history_context":{"type":["boolean","null"]},
+            "include_screen_context":{"type":["boolean","null"]},
+            "include_clipboard_context":{"type":["boolean","null"]},
             "voice_commands_enabled":{"type":["boolean","null"]}
         }), &["id","name"]),
         ("handy_delete_profile", "Delete an app-aware transcription profile by ID.", DeleteProfile, json!({"id":{"type":"string"}}), &["id"]),

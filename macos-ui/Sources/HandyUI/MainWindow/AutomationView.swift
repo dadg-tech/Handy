@@ -106,6 +106,7 @@ final class AutomationState {
     var editingProfile = false
     var profileBundleIdsDraft = ""
     var profileAppPatternsDraft = ""
+    var profileDomainPatternsDraft = ""
     var profileWordsDraft = ""
     var savingProfile = false
     var profileSheetError: String?
@@ -354,6 +355,7 @@ final class AutomationState {
         editingProfile = editing
         profileBundleIdsDraft = profile.appBundleIds.joined(separator: ", ")
         profileAppPatternsDraft = profile.appNamePatterns.joined(separator: ", ")
+        profileDomainPatternsDraft = profile.domainPatterns.joined(separator: ", ")
         profileWordsDraft = profile.customWords.joined(separator: ", ")
         profileSheetError = nil
         profileSheetPresented = true
@@ -368,6 +370,9 @@ final class AutomationState {
         if profileAppPatternsDraft != profile.appNamePatterns.joined(separator: ", ") {
             profile.appNamePatterns = Self.parseList(profileAppPatternsDraft)
         }
+        if profileDomainPatternsDraft != profile.domainPatterns.joined(separator: ", ") {
+            profile.domainPatterns = Self.parseList(profileDomainPatternsDraft)
+        }
         if profileWordsDraft != profile.customWords.joined(separator: ", ") {
             profile.customWords = Self.parseList(profileWordsDraft)
         }
@@ -381,8 +386,11 @@ final class AutomationState {
             profileSheetError = "Name cannot be empty."
             return
         }
-        guard !profile.appBundleIds.isEmpty || !profile.appNamePatterns.isEmpty else {
-            profileSheetError = "Add at least one bundle ID or app name pattern."
+        guard !profile.appBundleIds.isEmpty
+            || !profile.appNamePatterns.isEmpty
+            || !profile.domainPatterns.isEmpty
+        else {
+            profileSheetError = "Add at least one bundle ID, app name pattern, or domain."
             return
         }
         savingProfile = true

@@ -476,6 +476,8 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
     var editModePrompt: String
     var contextAwarePostProcessing: Bool
     var includeRecentHistoryContext: Bool
+    var includeScreenContext: Bool
+    var includeClipboardContext: Bool
     var sttHttpEnabled: Bool
     var sttHttpEndpoint: String
     var sttHttpModel: String
@@ -527,6 +529,8 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         case editModePrompt = "edit_mode_prompt"
         case contextAwarePostProcessing = "context_aware_post_processing"
         case includeRecentHistoryContext = "include_recent_history_context"
+        case includeScreenContext = "include_screen_context"
+        case includeClipboardContext = "include_clipboard_context"
         case sttHttpEnabled = "stt_http_enabled"
         case sttHttpEndpoint = "stt_http_endpoint"
         case sttHttpModel = "stt_http_model"
@@ -569,6 +573,8 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         editModePrompt = Self.defaultEditModePrompt
         contextAwarePostProcessing = false
         includeRecentHistoryContext = false
+        includeScreenContext = false
+        includeClipboardContext = false
         sttHttpEnabled = false
         sttHttpEndpoint = ""
         sttHttpModel = ""
@@ -612,6 +618,8 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         editModePrompt = try container.decodeIfPresent(String.self, forKey: .editModePrompt) ?? Self.defaultEditModePrompt
         contextAwarePostProcessing = try container.decodeIfPresent(Bool.self, forKey: .contextAwarePostProcessing) ?? false
         includeRecentHistoryContext = try container.decodeIfPresent(Bool.self, forKey: .includeRecentHistoryContext) ?? false
+        includeScreenContext = try container.decodeIfPresent(Bool.self, forKey: .includeScreenContext) ?? false
+        includeClipboardContext = try container.decodeIfPresent(Bool.self, forKey: .includeClipboardContext) ?? false
         sttHttpEnabled = try container.decodeIfPresent(Bool.self, forKey: .sttHttpEnabled) ?? false
         sttHttpEndpoint = try container.decodeIfPresent(String.self, forKey: .sttHttpEndpoint) ?? ""
         sttHttpModel = try container.decodeIfPresent(String.self, forKey: .sttHttpModel) ?? ""

@@ -1,13 +1,32 @@
 use crate::settings::{AppProfile, AppSettings};
 use std::collections::HashSet;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ActiveAppContext {
     pub bundle_id: Option<String>,
     pub app_name: Option<String>,
-    pid: Option<i32>,
+    pub pid: Option<i32>,
     pub(crate) window_title: Option<String>,
+    pub url: Option<String>,
+    pub domain: Option<String>,
+    /// Optional bounded focused text included only when the user opted in.
+    pub(crate) visible_text: Option<String>,
+    /// Optional bounded plain-text clipboard content included only when opted in.
+    pub(crate) clipboard: Option<String>,
 }
+
+impl PartialEq for ActiveAppContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.bundle_id == other.bundle_id
+            && self.app_name == other.app_name
+            && self.pid == other.pid
+            && self.window_title == other.window_title
+            && self.url == other.url
+            && self.domain == other.domain
+    }
+}
+
+impl Eq for ActiveAppContext {}
 
 impl ActiveAppContext {
     pub fn verifies_edit_target(&self, current: &Self) -> bool {
@@ -22,8 +41,46 @@ impl ActiveAppContext {
     }
 }
 
+/// Extract a normalized host/domain from a browser URL or bare host.
+///
+/// Lowercases the host, strips a leading `www.` and any trailing dot, and
+/// ignores non-HTTP(S) or unparseable values.
+pub fn extract_domain_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("about:")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("file:")
+        || lower.starts_with("chrome:")
+        || lower.starts_with("safari:")
+    {
+        return None;
+    }
+    let candidate = if lower.contains("://") {
+        trimmed.to_string()
+    } else if lower.starts_with("mailto:") || lower.starts_with("tel:") {
+        return None;
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    (!host.is_empty()).then_some(host)
+}
+
 pub fn active_app_context() -> ActiveAppContext {
-    active_app_context_fast()
+    active_app_context_fast().with_browser_url()
 }
 
 pub fn active_app_context_fast() -> ActiveAppContext {
@@ -32,14 +89,61 @@ pub fn active_app_context_fast() -> ActiveAppContext {
             bundle_id: app.bundleIdentifier().map(|id| id.to_string()),
             app_name: app.localizedName().map(|name| name.to_string()),
             pid: Some(app.processIdentifier()),
-            window_title: None,
+            ..ActiveAppContext::default()
         };
     }
     ActiveAppContext::default()
 }
 
 pub fn active_edit_context() -> ActiveAppContext {
-    active_app_context_fast().with_window_title()
+    active_app_context_fast()
+        .with_window_title()
+        .with_browser_url()
+}
+
+fn looks_like_browser(ctx: &ActiveAppContext) -> bool {
+    const BROWSER_BUNDLES: &[&str] = &[
+        "com.apple.safari",
+        "com.apple.safaritechnologypreview",
+        "com.google.chrome",
+        "com.google.chrome.canary",
+        "com.google.chrome.beta",
+        "com.google.chrome.dev",
+        "org.chromium.chromium",
+        "com.brave.browser",
+        "com.microsoft.edgemac",
+        "company.thebrowser.browser",
+        "company.thebrowser.dia",
+        "com.vivaldi.vivaldi",
+        "com.kagi.orion",
+        "com.kagi.kagimacos",
+    ];
+    if let Some(bundle) = ctx.bundle_id.as_deref() {
+        if BROWSER_BUNDLES.contains(&bundle.to_ascii_lowercase().as_str()) {
+            return true;
+        }
+    }
+    let Some(name) = ctx.app_name.as_deref() else {
+        return false;
+    };
+    let name = name.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "safari"
+            | "safari technology preview"
+            | "google chrome"
+            | "google chrome canary"
+            | "chrome"
+            | "chromium"
+            | "brave browser"
+            | "brave"
+            | "arc"
+            | "dia"
+            | "microsoft edge"
+            | "vivaldi"
+            | "orion"
+    ) || name.starts_with("google chrome")
+        || name.starts_with("safari technology")
 }
 
 impl ActiveAppContext {
@@ -58,12 +162,27 @@ impl ActiveAppContext {
             ..self
         }
     }
+
+    pub(crate) fn with_browser_url(mut self) -> Self {
+        if looks_like_browser(&self) {
+            if let Some(pid) = self.pid {
+                if let Some(url) = macos::browser_url(pid) {
+                    if let Some(domain) = extract_domain_from_url(&url) {
+                        self.url = Some(url);
+                        self.domain = Some(domain);
+                    }
+                }
+            }
+        }
+        self
+    }
 }
 
 mod macos {
     use objc2_foundation::NSString;
     use std::ffi::c_void;
     use std::ptr;
+    use std::time::{Duration, Instant};
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
@@ -82,7 +201,17 @@ mod macos {
         fn CFRelease(value: *const c_void);
         fn CFGetTypeID(value: *const c_void) -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFURLGetTypeID() -> usize;
+        fn CFURLGetString(url: *const c_void) -> *const c_void;
     }
+
+    const MAX_DEPTH: usize = 6;
+    const MAX_NODES: usize = 160;
+    const AX_TIMEOUT: f32 = 0.05;
+    const TOTAL_BUDGET: Duration = Duration::from_millis(250);
 
     struct OwnedCf(*const c_void);
 
@@ -95,17 +224,53 @@ mod macos {
 
     impl OwnedCf {
         fn copy_attribute(&self, name: &str) -> Option<Self> {
-            let attribute = NSString::from_str(name);
-            let mut value = ptr::null();
-            // SAFETY: The callers check that self is an AXUIElement. NSString
-            // bridges to CFString and value is a writable out parameter.
-            let error = unsafe { AXUIElementCopyAttributeValue(self.0, &*attribute, &mut value) };
-            if error == 0 && !value.is_null() {
-                Some(Self(value))
-            } else {
+            copy_ax_attribute(self.0, name)
+        }
+
+        fn read_string(&self) -> Option<String> {
+            // SAFETY: self owns a live CF object. Check its type before bridging.
+            unsafe {
+                if CFGetTypeID(self.0) != CFStringGetTypeID() {
+                    return None;
+                }
+                Some((&*self.0.cast::<NSString>()).to_string())
+            }
+        }
+
+        fn read_url(&self) -> Option<String> {
+            // SAFETY: self owns a live CF object. Check its URL/string type first.
+            unsafe {
+                if CFGetTypeID(self.0) == CFURLGetTypeID() {
+                    let string = CFURLGetString(self.0);
+                    if string.is_null() || CFGetTypeID(string) != CFStringGetTypeID() {
+                        return None;
+                    }
+                    return Some((&*string.cast::<NSString>()).to_string());
+                }
+                if CFGetTypeID(self.0) == CFStringGetTypeID() {
+                    return Some((&*self.0.cast::<NSString>()).to_string());
+                }
                 None
             }
         }
+    }
+
+    fn copy_ax_attribute(element: *const c_void, name: &str) -> Option<OwnedCf> {
+        let attribute = NSString::from_str(name);
+        let mut value = ptr::null();
+        // SAFETY: element is an AXUIElement, NSString bridges to CFString and
+        // value is a writable out parameter.
+        let error = unsafe { AXUIElementCopyAttributeValue(element, &*attribute, &mut value) };
+        if error == 0 && !value.is_null() {
+            Some(OwnedCf(value))
+        } else {
+            None
+        }
+    }
+
+    fn is_ax_element(value: &OwnedCf) -> bool {
+        // SAFETY: value owns a live CoreFoundation object.
+        unsafe { CFGetTypeID(value.0) == AXUIElementGetTypeID() }
     }
 
     pub(super) fn focused_window_string(pid: i32, attribute: &str) -> Option<String> {
@@ -118,56 +283,225 @@ mod macos {
         // SAFETY: app is an owned AXUIElement.
         unsafe { AXUIElementSetMessagingTimeout(app.0, 0.15) };
         let window = app.copy_attribute("AXFocusedWindow")?;
-        // SAFETY: window owns a live CF value. Check its type before use.
-        if unsafe { CFGetTypeID(window.0) != AXUIElementGetTypeID() } {
+        if !is_ax_element(&window) {
             return None;
         }
         // SAFETY: window was checked to be an AXUIElement.
         unsafe { AXUIElementSetMessagingTimeout(window.0, 0.15) };
-        let value = window.copy_attribute(attribute)?;
-        // SAFETY: value owns a live CF value. CFString bridges to NSString.
-        if unsafe { CFGetTypeID(value.0) != CFStringGetTypeID() } {
+        window.copy_attribute(attribute)?.read_string()
+    }
+
+    pub(super) fn browser_url(pid: i32) -> Option<String> {
+        // SAFETY: AX creates an application element for the supplied PID.
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
             return None;
         }
-        Some(unsafe { &*value.0.cast::<NSString>() }.to_string())
+        let app = OwnedCf(app);
+        // SAFETY: app is an owned AXUIElement.
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.15) };
+        let window = app.copy_attribute("AXFocusedWindow")?;
+        if !is_ax_element(&window) {
+            return None;
+        }
+        let deadline = Instant::now() + TOTAL_BUDGET;
+        let mut nodes = 0;
+        search_url(window.0, 0, &mut nodes, deadline)
+            .filter(|url| super::extract_domain_from_url(url).is_some())
     }
+
+    fn text_field_url(element: *const c_void) -> Option<String> {
+        let value = copy_ax_attribute(element, "AXValue")?.read_string()?;
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || (trimmed.contains('.') && !lower.contains(':'))
+        {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn search_url(
+        element: *const c_void,
+        depth: usize,
+        nodes: &mut usize,
+        deadline: Instant,
+    ) -> Option<String> {
+        if Instant::now() >= deadline || depth > MAX_DEPTH || *nodes >= MAX_NODES {
+            return None;
+        }
+        // SAFETY: CFGetTypeID accepts any live CF pointer.
+        if unsafe { CFGetTypeID(element) } != unsafe { AXUIElementGetTypeID() } {
+            return None;
+        }
+        *nodes += 1;
+        // SAFETY: element was checked to be an AXUIElement.
+        unsafe { AXUIElementSetMessagingTimeout(element, AX_TIMEOUT) };
+        let role = copy_ax_attribute(element, "AXRole")
+            .and_then(|value| value.read_string())
+            .unwrap_or_default();
+        if role == "AXWebArea" {
+            return copy_ax_attribute(element, "AXURL").and_then(|value| value.read_url());
+        }
+        if role == "AXTextField" {
+            if let Some(url) = text_field_url(element) {
+                return Some(url);
+            }
+        }
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let children = copy_ax_attribute(element, "AXChildren")?;
+        // SAFETY: value owns a live CoreFoundation object.
+        if unsafe { CFGetTypeID(children.0) } != unsafe { CFArrayGetTypeID() } {
+            return None;
+        }
+        // SAFETY: children was checked to be a CFArray.
+        let count = unsafe { CFArrayGetCount(children.0) };
+        let limit = count.clamp(0, 64);
+        for index in 0..limit {
+            if Instant::now() >= deadline || *nodes >= MAX_NODES {
+                break;
+            }
+            // SAFETY: index is within the array bounds; the returned element is
+            // borrowed from the array, which stays alive during recursion.
+            let child = unsafe { CFArrayGetValueAtIndex(children.0, index) };
+            if child.is_null() {
+                continue;
+            }
+            if let Some(url) = search_url(child, depth + 1, nodes, deadline) {
+                return Some(url);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DomainMatchRank {
+    Suffix = 1,
+    Exact = 2,
+}
+
+fn normalize_domain_pattern(pattern: &str) -> Option<(String, bool)> {
+    let mut value = pattern.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return None;
+    }
+    for prefix in ["https://", "http://"] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            value = rest.to_string();
+            break;
+        }
+    }
+    if let Some((host, _)) = value.split_once('/') {
+        value = host.to_string();
+    }
+    let value = value.trim_end_matches('.').to_string();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix("*.") {
+        let rest = rest.trim_start_matches('.');
+        let rest = rest.strip_prefix("www.").unwrap_or(rest);
+        return (!rest.is_empty()).then(|| (rest.to_string(), true));
+    }
+    if let Some(rest) = value.strip_prefix('.') {
+        let rest = rest.strip_prefix("www.").unwrap_or(rest);
+        return (!rest.is_empty()).then(|| (rest.to_string(), true));
+    }
+    let value = value.strip_prefix("www.").unwrap_or(&value);
+    (!value.is_empty()).then(|| (value.to_string(), false))
+}
+
+fn domain_pattern_rank(pattern: &str, domain: &str) -> Option<DomainMatchRank> {
+    let (base, wildcard) = normalize_domain_pattern(pattern)?;
+    if domain == base {
+        return (!wildcard).then_some(DomainMatchRank::Exact);
+    }
+    domain
+        .ends_with(&format!(".{base}"))
+        .then_some(DomainMatchRank::Suffix)
+}
+
+fn pattern_list_matches(value: Option<&str>, patterns: &[String]) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.trim().to_lowercase();
+        !pattern.is_empty() && value.contains(&pattern)
+    })
+}
+
+fn bundle_list_matches(bundle: Option<&str>, patterns: &[String]) -> bool {
+    pattern_list_matches(bundle, patterns)
+}
+
+fn profile_domain_rank(profile: &AppProfile, ctx: &ActiveAppContext) -> Option<DomainMatchRank> {
+    if profile.domain_patterns.iter().all(|p| p.trim().is_empty()) {
+        return None;
+    }
+    let domain = ctx.domain.as_deref()?.to_ascii_lowercase();
+    let bundle = ctx.bundle_id.as_ref().map(|id| id.to_lowercase());
+    let name = ctx.app_name.as_ref().map(|name| name.to_lowercase());
+    if !profile.app_bundle_ids.is_empty()
+        && !bundle_list_matches(bundle.as_deref(), &profile.app_bundle_ids)
+    {
+        return None;
+    }
+    if !profile.app_name_patterns.is_empty()
+        && !pattern_list_matches(name.as_deref(), &profile.app_name_patterns)
+    {
+        return None;
+    }
+    profile
+        .domain_patterns
+        .iter()
+        .filter_map(|pattern| domain_pattern_rank(pattern, &domain))
+        .max()
 }
 
 pub fn resolve_profile<'a>(
     profiles: &'a [AppProfile],
     ctx: &ActiveAppContext,
 ) -> Option<&'a AppProfile> {
+    let mut best_domain: Option<(DomainMatchRank, &'a AppProfile)> = None;
+    for profile in profiles.iter().filter(|p| p.enabled) {
+        let Some(rank) = profile_domain_rank(profile, ctx) else {
+            continue;
+        };
+        if best_domain.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best_domain = Some((rank, profile));
+        }
+    }
+    if let Some((_, profile)) = best_domain {
+        return Some(profile);
+    }
+
     let bundle = ctx.bundle_id.as_ref().map(|id| id.to_lowercase());
     let name = ctx.app_name.as_ref().map(|name| name.to_lowercase());
-    let matches = |value: Option<&str>, patterns: &[String]| {
-        value.is_some_and(|value| {
-            patterns.iter().any(|pattern| {
-                !pattern.trim().is_empty() && value.contains(&pattern.to_lowercase())
-            })
-        })
+    let generic = || {
+        profiles
+            .iter()
+            .filter(|p| p.enabled && p.domain_patterns.iter().all(|d| d.trim().is_empty()))
     };
-    profiles
-        .iter()
-        .filter(|p| p.enabled)
+    generic()
         .find(|p| {
             bundle.as_deref().is_some_and(|bundle| {
                 p.app_bundle_ids
                     .iter()
-                    .any(|id| bundle == id.to_lowercase())
+                    .any(|id| bundle == id.trim().to_lowercase())
             })
         })
-        .or_else(|| {
-            profiles
-                .iter()
-                .filter(|p| p.enabled)
-                .find(|p| matches(bundle.as_deref(), &p.app_bundle_ids))
-        })
-        .or_else(|| {
-            profiles
-                .iter()
-                .filter(|p| p.enabled)
-                .find(|p| matches(name.as_deref(), &p.app_name_patterns))
-        })
+        .or_else(|| generic().find(|p| pattern_list_matches(bundle.as_deref(), &p.app_bundle_ids)))
+        .or_else(|| generic().find(|p| pattern_list_matches(name.as_deref(), &p.app_name_patterns)))
 }
 
 pub fn apply_profile_to_settings(base: &AppSettings, profile: &AppProfile) -> AppSettings {
@@ -211,6 +545,8 @@ pub fn apply_profile_to_settings(base: &AppSettings, profile: &AppProfile) -> Ap
     settings.context_aware_post_processing &= profile.context_aware_post_processing != Some(false);
     settings.include_recent_history_context &=
         profile.include_recent_history_context != Some(false);
+    settings.include_screen_context &= profile.include_screen_context != Some(false);
+    settings.include_clipboard_context &= profile.include_clipboard_context != Some(false);
     if let Some(enabled) = profile.voice_commands_enabled {
         settings.voice_commands_enabled = enabled;
     }
@@ -239,6 +575,7 @@ pub(crate) mod tests {
             app_name: Some("Editor".into()),
             pid: Some(123),
             window_title: Some("Draft".into()),
+            ..ActiveAppContext::default()
         }
     }
 
@@ -282,6 +619,157 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn extracts_normalized_domains_from_browser_urls() {
+        assert_eq!(
+            extract_domain_from_url("https://www.GitHub.com:443/org/repo?x=1#y").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            extract_domain_from_url("http://mail.google.com/inbox").as_deref(),
+            Some("mail.google.com")
+        );
+        assert_eq!(
+            extract_domain_from_url("https://example.com.").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_domain_from_url("HTTPS://Sub.Example.CO.UK/path").as_deref(),
+            Some("sub.example.co.uk")
+        );
+        assert_eq!(
+            extract_domain_from_url("github.com/path").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            extract_domain_from_url("www.github.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            extract_domain_from_url("https://user:pass@www.example.com/path").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_domain_from_url("https://localhost:3000").as_deref(),
+            Some("localhost")
+        );
+    }
+
+    #[test]
+    fn rejects_non_http_and_invalid_urls() {
+        for value in [
+            "",
+            "   ",
+            "about:blank",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "mailto:user@example.com",
+            "not a url",
+            "https://",
+            "http://[::1",
+        ] {
+            assert_eq!(extract_domain_from_url(value), None, "url={value:?}");
+        }
+    }
+
+    #[test]
+    fn domain_profile_beats_generic_browser_bundle_profile() {
+        let profiles = [
+            profile(json!({
+                "id": "chrome-generic", "name": "Chrome",
+                "app_bundle_ids": ["com.google.Chrome"], "formatting_prompt": "generic"
+            })),
+            profile(json!({
+                "id": "github", "name": "GitHub",
+                "domain_patterns": ["github.com"], "app_bundle_ids": ["com.google.Chrome"],
+                "formatting_prompt": "github"
+            })),
+            profile(json!({
+                "id": "gmail", "name": "Gmail",
+                "domain_patterns": ["mail.google.com"], "formatting_prompt": "gmail"
+            })),
+            profile(json!({
+                "id": "wildcard", "name": "Wild",
+                "domain_patterns": ["*.example.com"], "formatting_prompt": "wild"
+            })),
+        ];
+        let ctx = ActiveAppContext {
+            bundle_id: Some("com.google.Chrome".into()),
+            app_name: Some("Google Chrome".into()),
+            domain: Some("api.github.com".into()),
+            url: Some("https://api.github.com/repos".into()),
+            ..ActiveAppContext::default()
+        };
+        assert_eq!(resolve_profile(&profiles, &ctx).unwrap().id, "github");
+
+        let ctx = ActiveAppContext {
+            domain: Some("mail.google.com".into()),
+            ..ctx
+        };
+        assert_eq!(resolve_profile(&profiles, &ctx).unwrap().id, "gmail");
+
+        let ctx = ActiveAppContext {
+            domain: Some("docs.example.com".into()),
+            ..ctx
+        };
+        assert_eq!(resolve_profile(&profiles, &ctx).unwrap().id, "wildcard");
+
+        let ctx = ActiveAppContext {
+            domain: Some("example.com".into()),
+            ..ctx
+        };
+        assert_eq!(
+            resolve_profile(&profiles, &ctx).unwrap().id,
+            "chrome-generic"
+        );
+    }
+
+    #[test]
+    fn domain_profile_with_bundle_requires_both_and_exact_domain_wins() {
+        let profiles = [
+            profile(json!({
+                "id": "generic-suffix", "name": "Suffix",
+                "domain_patterns": ["github.com"]
+            })),
+            profile(json!({
+                "id": "exact", "name": "Exact",
+                "domain_patterns": ["api.github.com"]
+            })),
+            profile(json!({
+                "id": "chrome-only", "name": "Chrome",
+                "domain_patterns": ["github.com"], "app_bundle_ids": ["com.google.Chrome"]
+            })),
+        ];
+        let ctx = ActiveAppContext {
+            bundle_id: Some("com.apple.Safari".into()),
+            app_name: Some("Safari".into()),
+            domain: Some("api.github.com".into()),
+            ..ActiveAppContext::default()
+        };
+        assert_eq!(resolve_profile(&profiles, &ctx).unwrap().id, "exact");
+        let ctx = ActiveAppContext {
+            bundle_id: Some("com.google.Chrome".into()),
+            app_name: Some("Google Chrome".into()),
+            domain: Some("api.github.com".into()),
+            ..ActiveAppContext::default()
+        };
+        assert_eq!(resolve_profile(&profiles, &ctx).unwrap().id, "exact");
+        // A domain profile with bundle IDs must not fall back to generic bundle
+        // matching when its domain does not match.
+        let only_bundle = [profile(json!({
+            "id": "chrome-github", "name": "Chrome GitHub",
+            "domain_patterns": ["github.com"], "app_bundle_ids": ["com.google.Chrome"]
+        }))];
+        let ctx = ActiveAppContext {
+            bundle_id: Some("com.google.Chrome".into()),
+            app_name: Some("Google Chrome".into()),
+            domain: Some("example.com".into()),
+            ..ActiveAppContext::default()
+        };
+        assert!(resolve_profile(&only_bundle, &ctx).is_none());
+    }
+
+    #[test]
     fn enabled_exact_bundle_beats_substring_and_name_matches() {
         let mut profiles = [
             profile(json!({"id":"name","name":"Name","app_name_patterns":["CODE"]})),
@@ -316,6 +804,8 @@ pub(crate) mod tests {
             redact_secrets_before_llm: false,
             context_aware_post_processing: false,
             include_recent_history_context: true,
+            include_screen_context: true,
+            include_clipboard_context: true,
             ..AppSettings::default()
         };
         assert!(!base.voice_commands_enabled);
@@ -325,6 +815,7 @@ pub(crate) mod tests {
             "post_process_provider_id": "custom", "formatting_prompt": "Use concise paragraphs.",
             "privacy_mode_ram_only": false, "redact_secrets_before_llm": true,
             "context_aware_post_processing": true, "include_recent_history_context": false,
+            "include_screen_context": false, "include_clipboard_context": false,
             "voice_commands_enabled": true
         }));
         let effective = apply_profile_to_settings(&base, &overrides);
@@ -339,14 +830,25 @@ pub(crate) mod tests {
         assert!(effective.redact_secrets_before_llm);
         assert!(!effective.context_aware_post_processing);
         assert!(!effective.include_recent_history_context);
+        assert!(!effective.include_screen_context);
+        assert!(!effective.include_clipboard_context);
         assert!(effective.voice_commands_enabled);
-        assert!(serde_json::to_value(effective)
+        assert!(serde_json::to_value(&effective)
             .unwrap()
             .get("profile_formatting_prompt")
             .is_none());
         assert_eq!(base.selected_model, "global");
         assert!(base.uses_http_stt());
         assert!(!base.voice_commands_enabled);
+
+        let cannot_enable = profile(json!({
+            "id": "opt-in", "name": "Opt in",
+            "include_screen_context": true, "include_clipboard_context": true
+        }));
+        let off = AppSettings::default();
+        let effective = apply_profile_to_settings(&off, &cannot_enable);
+        assert!(!effective.include_screen_context);
+        assert!(!effective.include_clipboard_context);
     }
 
     #[test]

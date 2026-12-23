@@ -285,6 +285,8 @@ impl Control {
                 Ok(json!({
                     "bundle_id": context.bundle_id,
                     "app_name": context.app_name,
+                    "url": context.url,
+                    "domain": context.domain,
                     "matched_profile_id": profile_id,
                 }))
             }
