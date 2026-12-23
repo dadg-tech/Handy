@@ -57,6 +57,8 @@ pub struct UiSnapshot {
     pub hermes_pending_count: usize,
     pub hermes_approval_id: Option<String>,
     pub hermes_summary: Option<String>,
+    #[serde(default)]
+    pub pending_correction_suggestion: Option<CorrectionSuggestion>,
     pub pending_window_request: Option<WindowRequest>,
 }
 
@@ -77,6 +79,18 @@ pub struct DictationContext {
     #[serde(default)]
     pub quiet_voice: bool,
     pub started_at_ms: u64,
+}
+
+/// A passive post-paste correction the user can add as a replacement rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionSuggestion {
+    pub id: String,
+    pub mistaken: String,
+    pub corrected: String,
+    #[serde(default)]
+    pub history_id: Option<i64>,
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 impl UiSnapshot {
@@ -109,6 +123,7 @@ impl UiSnapshot {
             hermes_pending_count: 0,
             hermes_approval_id: None,
             hermes_summary: None,
+            pending_correction_suggestion: None,
             pending_window_request: None,
         }
     }
@@ -161,6 +176,9 @@ pub enum UiEvent {
         approval_id: Option<String>,
         summary: Option<String>,
     },
+    CorrectionSuggestion {
+        suggestion: Option<CorrectionSuggestion>,
+    },
     SettingsChanged,
     OpenWindow {
         id: u64,
@@ -199,6 +217,7 @@ impl UiEvent {
             Self::TtsState { .. } => "tts_state",
             Self::VoiceState { .. } => "voice_state",
             Self::HermesApproval { .. } => "hermes_approval",
+            Self::CorrectionSuggestion { .. } => "correction_suggestion",
             Self::SettingsChanged => "settings_changed",
             Self::OpenWindow { .. } => "open_window",
             Self::HistoryChanged { .. } => "history_changed",
@@ -276,6 +295,7 @@ impl UiEventBus {
         state.snapshot.translated = None;
         state.snapshot.final_text = None;
         state.snapshot.original = None;
+        state.snapshot.pending_correction_suggestion = None;
         state.snapshot.revision = state.snapshot.revision.saturating_add(1);
         let envelope = UiEventEnvelope {
             instance_id: self.instance_id.clone(),
@@ -457,6 +477,39 @@ impl UiEventBus {
 
     pub fn publish_settings_changed(&self) {
         self.commit(|_| UiEvent::SettingsChanged);
+    }
+
+    pub fn publish_correction_suggestion(&self, suggestion: CorrectionSuggestion) {
+        self.commit(|snapshot| {
+            snapshot.pending_correction_suggestion = Some(suggestion.clone());
+            UiEvent::CorrectionSuggestion {
+                suggestion: Some(suggestion),
+            }
+        });
+    }
+
+    /// Clear the pending suggestion when `id` matches (or unconditionally when
+    /// `None`). Returns the suggestion that was cleared.
+    pub fn clear_correction_suggestion(&self, id: Option<&str>) -> Option<CorrectionSuggestion> {
+        let mut state = self.lock();
+        let matches = state
+            .snapshot
+            .pending_correction_suggestion
+            .as_ref()
+            .is_some_and(|suggestion| id.is_none_or(|wanted| suggestion.id == wanted));
+        if !matches {
+            return None;
+        }
+        let removed = state.snapshot.pending_correction_suggestion.take();
+        state.snapshot.revision = state.snapshot.revision.saturating_add(1);
+        let envelope = UiEventEnvelope {
+            instance_id: self.instance_id.clone(),
+            revision: state.snapshot.revision,
+            generation: state.snapshot.generation,
+            event: UiEvent::CorrectionSuggestion { suggestion: None },
+        };
+        let _ = self.events.send(envelope);
+        removed
     }
 
     pub fn request_open_window(&self, target: impl Into<String>) -> WindowRequest {
@@ -643,6 +696,19 @@ pub fn publish_settings_changed(app: &Backend) {
     if let Some(bus) = bus(app) {
         bus.publish_settings_changed();
     }
+}
+
+pub fn publish_correction_suggestion(app: &Backend, suggestion: CorrectionSuggestion) {
+    if let Some(bus) = bus(app) {
+        bus.publish_correction_suggestion(suggestion);
+    }
+}
+
+pub(crate) fn take_correction_suggestion(
+    app: &Backend,
+    id: Option<&str>,
+) -> Option<CorrectionSuggestion> {
+    bus(app).and_then(|bus| bus.clear_correction_suggestion(id))
 }
 
 pub fn request_open_window(app: &Backend, target: impl Into<String>) -> Option<WindowRequest> {
@@ -953,6 +1019,61 @@ mod tests {
         assert_eq!(value["type"], "phase");
         assert_eq!(value["phase"], "recording");
         assert_eq!(event.type_name(), "phase");
+    }
+
+    #[test]
+    fn correction_suggestion_is_published_and_cleared_by_id() {
+        let bus = UiEventBus::new();
+        let (mut rx, _) = bus.subscribe();
+        let suggestion = CorrectionSuggestion {
+            id: "s1".into(),
+            mistaken: "hand tea".into(),
+            corrected: "Handy".into(),
+            history_id: Some(7),
+            project: None,
+        };
+        bus.publish_correction_suggestion(suggestion.clone());
+        assert_eq!(
+            bus.snapshot().pending_correction_suggestion,
+            Some(suggestion.clone())
+        );
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(
+            event.event,
+            UiEvent::CorrectionSuggestion { suggestion: Some(ref value) }
+                if value.id == "s1"
+        ));
+
+        assert!(bus.clear_correction_suggestion(Some("other")).is_none());
+        assert_eq!(
+            bus.snapshot().pending_correction_suggestion,
+            Some(suggestion.clone())
+        );
+        assert_eq!(
+            bus.clear_correction_suggestion(Some("s1")),
+            Some(suggestion)
+        );
+        assert_eq!(bus.snapshot().pending_correction_suggestion, None);
+        let cleared = rx.try_recv().unwrap();
+        assert!(matches!(
+            cleared.event,
+            UiEvent::CorrectionSuggestion { suggestion: None }
+        ));
+        assert_eq!(cleared.event.type_name(), "correction_suggestion");
+    }
+
+    #[test]
+    fn new_generation_drops_a_stale_correction_suggestion() {
+        let bus = UiEventBus::new();
+        bus.publish_correction_suggestion(CorrectionSuggestion {
+            id: "s1".into(),
+            mistaken: "hand tea".into(),
+            corrected: "Handy".into(),
+            history_id: None,
+            project: None,
+        });
+        bus.bump_generation(Some("transcribe"));
+        assert_eq!(bus.snapshot().pending_correction_suggestion, None);
     }
 
     #[test]

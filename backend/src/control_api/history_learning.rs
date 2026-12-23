@@ -42,6 +42,14 @@ pub(super) enum LearningRequest {
     Undo {
         id: String,
     },
+    AcceptPassive {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    DismissPassive {
+        #[serde(default)]
+        id: Option<String>,
+    },
 }
 
 pub(super) async fn run(app: &Backend, request: LearningRequest) -> Result<Value, ApiError> {
@@ -128,6 +136,35 @@ pub(super) async fn run(app: &Backend, request: LearningRequest) -> Result<Value
         }
         LearningRequest::Undo { id } => {
             change_learning_settings(app, |settings| undo(settings, &id))
+        }
+        LearningRequest::AcceptPassive { id } => {
+            if get_settings(app).privacy_mode_ram_only {
+                return Err(ApiError(409, RAM_ONLY_CORRECTIONS.into()));
+            }
+            let Some(suggestion) = crate::events::take_correction_suggestion(app, id.as_deref())
+            else {
+                return Ok(json!(get_settings(app).learned_corrections));
+            };
+            let mistaken = term(suggestion.mistaken)?;
+            let corrected = term(suggestion.corrected)?;
+            if mistaken == corrected {
+                return Ok(json!(get_settings(app).learned_corrections));
+            }
+            let item = LearnedCorrection {
+                id: new_id()?,
+                project: suggestion.project.map(PathBuf::from),
+                mistaken: Some(mistaken),
+                corrected,
+                target: LearningTarget::Replacement,
+                history_id: suggestion.history_id,
+                history_timestamp: None,
+                owns_global_item: false,
+            };
+            change_learning_settings(app, move |settings| confirm(settings, item))
+        }
+        LearningRequest::DismissPassive { id } => {
+            let _ = crate::events::take_correction_suggestion(app, id.as_deref());
+            Ok(json!(get_settings(app).learned_corrections))
         }
     }
 }
@@ -325,6 +362,63 @@ mod tests {
             history_timestamp: Some(123),
             owns_global_item: false,
         }
+    }
+
+    #[tokio::test]
+    async fn passive_suggestion_accept_creates_an_undoable_replacement_and_dismiss_clears_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = crate::settings::backend_with_settings_path(
+            AppSettings::default(),
+            &directory.path().join("settings.json"),
+        );
+        app.manage(Arc::new(crate::events::UiEventBus::new()));
+        let suggestion = crate::events::CorrectionSuggestion {
+            id: "suggestion_1".into(),
+            mistaken: "hand tea".into(),
+            corrected: "Handy".into(),
+            history_id: None,
+            project: None,
+        };
+        crate::events::publish_correction_suggestion(&app, suggestion.clone());
+        run(
+            &app,
+            LearningRequest::AcceptPassive {
+                id: Some("suggestion_1".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let settings = get_settings(&app);
+        assert_eq!(settings.replacement_rules.len(), 1);
+        assert_eq!(settings.replacement_rules[0].pattern, "hand tea");
+        assert_eq!(settings.replacement_rules[0].replacement, "Handy");
+        assert_eq!(settings.learned_corrections.len(), 1);
+        assert!(app
+            .state::<Arc<crate::events::UiEventBus>>()
+            .snapshot()
+            .pending_correction_suggestion
+            .is_none());
+
+        let undo_id = settings.learned_corrections[0].id.clone();
+        run(&app, LearningRequest::Undo { id: undo_id })
+            .await
+            .unwrap();
+        assert!(get_settings(&app).replacement_rules.is_empty());
+
+        crate::events::publish_correction_suggestion(&app, suggestion);
+        run(
+            &app,
+            LearningRequest::DismissPassive {
+                id: Some("suggestion_1".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(app
+            .state::<Arc<crate::events::UiEventBus>>()
+            .snapshot()
+            .pending_correction_suggestion
+            .is_none());
     }
 
     #[tokio::test]

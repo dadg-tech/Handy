@@ -77,6 +77,20 @@ struct DictationContext: Codable, Equatable, Sendable {
     }
 }
 
+/// A passive post-paste correction the user can add as a replacement rule.
+struct CorrectionSuggestion: Codable, Equatable, Sendable, Identifiable {
+    var id: String
+    var mistaken: String
+    var corrected: String
+    var historyId: Int64?
+    var project: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, mistaken, corrected, project
+        case historyId = "history_id"
+    }
+}
+
 /// Authoritative UI projection. Field names match `events::UiSnapshot`.
 struct UiSnapshot: Codable, Equatable, Sendable {
     var instanceId: String
@@ -106,6 +120,7 @@ struct UiSnapshot: Codable, Equatable, Sendable {
     var hermesPendingCount: Int
     var hermesApprovalId: String?
     var hermesSummary: String?
+    var pendingCorrectionSuggestion: CorrectionSuggestion?
     var pendingWindowRequest: WindowRequest?
 
     static func idle(instanceId: String = "") -> UiSnapshot {
@@ -135,6 +150,7 @@ struct UiSnapshot: Codable, Equatable, Sendable {
             hermesPendingCount: 0,
             hermesApprovalId: nil,
             hermesSummary: nil,
+            pendingCorrectionSuggestion: nil,
             pendingWindowRequest: nil
         )
     }
@@ -167,6 +183,7 @@ struct UiSnapshot: Codable, Equatable, Sendable {
         case hermesPendingCount = "hermes_pending_count"
         case hermesApprovalId = "hermes_approval_id"
         case hermesSummary = "hermes_summary"
+        case pendingCorrectionSuggestion = "pending_correction_suggestion"
         case pendingWindowRequest = "pending_window_request"
     }
 }
@@ -183,6 +200,7 @@ enum UiEvent: Equatable, Sendable {
     case ttsState(speaking: Bool)
     case voiceState(active: Bool, mode: String, paused: Bool, speaking: Bool, status: String?)
     case hermesApproval(pendingCount: Int, approvalId: String?, summary: String?)
+    case correctionSuggestion(suggestion: CorrectionSuggestion?)
     case settingsChanged
     case openWindow(id: UInt64, target: String)
     case historyChanged(id: Int64?, deleted: [Int64])
@@ -204,6 +222,7 @@ enum UiEvent: Equatable, Sendable {
         case .ttsState: return "tts_state"
         case .voiceState: return "voice_state"
         case .hermesApproval: return "hermes_approval"
+        case .correctionSuggestion: return "correction_suggestion"
         case .settingsChanged: return "settings_changed"
         case .openWindow: return "open_window"
         case .historyChanged: return "history_changed"
@@ -240,6 +259,7 @@ extension UiEvent: Codable {
         case pendingCount = "pending_count"
         case approvalId = "approval_id"
         case summary
+        case suggestion
         case id
         case deleted
         case target
@@ -299,6 +319,10 @@ extension UiEvent: Codable {
                 pendingCount: try container.decode(Int.self, forKey: .pendingCount),
                 approvalId: try container.decodeIfPresent(String.self, forKey: .approvalId),
                 summary: try container.decodeIfPresent(String.self, forKey: .summary)
+            )
+        case "correction_suggestion":
+            self = .correctionSuggestion(
+                suggestion: try container.decodeIfPresent(CorrectionSuggestion.self, forKey: .suggestion)
             )
         case "settings_changed":
             self = .settingsChanged
@@ -376,6 +400,12 @@ extension UiEvent: Codable {
             try container.encode(pendingCount, forKey: .pendingCount)
             try container.encodeIfPresent(approvalId, forKey: .approvalId)
             try container.encodeIfPresent(summary, forKey: .summary)
+        case .correctionSuggestion(let suggestion):
+            if let suggestion {
+                try container.encode(suggestion, forKey: .suggestion)
+            } else {
+                try container.encodeNil(forKey: .suggestion)
+            }
         case .settingsChanged:
             break
         case .openWindow(let id, let target):
@@ -752,6 +782,7 @@ struct SettingsPayload: Codable, Equatable, Sendable {
     var autostartEnabled: Bool?
     var showTrayIcon: Bool?
     var privacyModeRamOnly: Bool?
+    var passiveCorrectionLearningEnabled: Bool?
     var bindings: [String: ShortcutBindingInfo]?
 
     enum CodingKeys: String, CodingKey {
@@ -782,6 +813,7 @@ struct SettingsPayload: Codable, Equatable, Sendable {
         case autostartEnabled = "autostart_enabled"
         case showTrayIcon = "show_tray_icon"
         case privacyModeRamOnly = "privacy_mode_ram_only"
+        case passiveCorrectionLearningEnabled = "passive_correction_learning_enabled"
         case bindings
     }
 }
@@ -954,6 +986,8 @@ struct SettingsPatch: Encodable, Equatable, Sendable {
                 next.autostartEnabled = value.boolValue
             case "show_tray_icon":
                 next.showTrayIcon = value.boolValue
+            case "passive_correction_learning_enabled":
+                next.passiveCorrectionLearningEnabled = value.boolValue
             default:
                 break
             }

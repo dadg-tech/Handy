@@ -79,6 +79,51 @@ struct NotchHudView: View {
             livePanel
         case .recording:
             recordingPill
+        case .correctionSuggestion:
+            correctionSuggestionPill
+        }
+    }
+
+    @ViewBuilder
+    private var correctionSuggestionPill: some View {
+        if let suggestion = state.correctionSuggestion {
+            HStack(spacing: 6) {
+                Text("\(suggestion.mistaken) → \(suggestion.corrected)")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .truncationMode(.middle)
+                Button(t("Add")) {
+                    Task {
+                        if (try? await client.acceptPassiveCorrection(id: suggestion.id)) != nil {
+                            state.dismissCorrectionSuggestionLocally(id: suggestion.id)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(accent.opacity(0.18)))
+                .help(t("Add correction"))
+                .accessibilityLabel(t("Add correction"))
+                Button {
+                    state.dismissCorrectionSuggestionLocally(id: suggestion.id)
+                    Task { _ = try? await client.dismissPassiveCorrection(id: suggestion.id) }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(muted)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help(t("Dismiss"))
+                .accessibilityLabel(t("Dismiss"))
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
         }
     }
 

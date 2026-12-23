@@ -162,6 +162,10 @@ final class AppRuntime {
             guard let panel, let hud else { return }
             panel.sync(state: hud)
         }
+        hud.onCorrectionSuggestionExpired = { [weak client] id in
+            guard let client else { return }
+            Task { _ = try? await client.dismissPassiveCorrection(id: id) }
+        }
 
         let hud = self.hud
         let menu = self.menu
@@ -290,6 +294,7 @@ final class AppRuntime {
 
     func shutdown() {
         hud.onLayoutChange = nil
+        hud.onCorrectionSuggestionExpired = nil
         meterTask?.cancel()
         meterTask = nil
         envelopeTask?.cancel()

@@ -42,7 +42,7 @@ fn utf16_byte_offset(value: &str, offset: usize) -> Option<usize> {
 #[cfg(target_os = "macos")]
 pub(crate) use platform::{
     focused_element_identity, read_focused_text_snippet, read_selected_text, replace_selected_text,
-    replace_trailing_text_at_caret, CommandTarget,
+    replace_trailing_text_at_caret, CommandTarget, PastedSpanHandle,
 };
 
 #[cfg(any(target_os = "macos", test))]
@@ -79,6 +79,32 @@ fn snippet_around_caret(
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn read_focused_text_snippet(_: usize) -> Option<String> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct PastedSpanHandle;
+
+#[cfg(not(target_os = "macos"))]
+impl PastedSpanHandle {
+    pub(crate) fn capture_after_paste(_: &str) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        ""
+    }
+
+    pub(crate) fn start_utf16(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn end_utf16(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn read_current_value(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -508,6 +534,67 @@ mod platform {
                 self.element.set(&attribute, &original);
             }
             Err("Could not verify or remove the last insertion".into())
+        }
+    }
+
+    /// The focused text element immediately after a paste, plus the UTF-16
+    /// range of the pasted text inside its post-paste value. Kept alive to
+    /// watch for a small user correction inside that range.
+    pub(crate) struct PastedSpanHandle {
+        element: Arc<Element>,
+        value: String,
+        start_utf16: usize,
+        end_utf16: usize,
+    }
+
+    impl PastedSpanHandle {
+        pub(crate) fn capture_after_paste(pasted_text: &str) -> Option<Self> {
+            if pasted_text.is_empty() || crate::secure_input::is_enabled_now() {
+                return None;
+            }
+            let element = Arc::new(Element::focused()?);
+            if !element.allows_text_replacement() {
+                return None;
+            }
+            let value = element.text(VALUE)?;
+            let caret = element.range()?;
+            if caret.length != 0 || caret.location < 0 {
+                return None;
+            }
+            if !element.is_focused() {
+                return None;
+            }
+            let (start, length) =
+                verify_trailing_utf16_range(&value, caret.location as usize, pasted_text)?;
+            let end = start.checked_add(length)?;
+            Some(Self {
+                element,
+                value,
+                start_utf16: start,
+                end_utf16: end,
+            })
+        }
+
+        pub(crate) fn value(&self) -> &str {
+            &self.value
+        }
+
+        pub(crate) fn start_utf16(&self) -> usize {
+            self.start_utf16
+        }
+
+        pub(crate) fn end_utf16(&self) -> usize {
+            self.end_utf16
+        }
+
+        pub(crate) fn read_current_value(&self) -> Option<String> {
+            if crate::secure_input::is_enabled_now()
+                || !self.element.allows_text_replacement()
+                || !self.element.is_focused()
+            {
+                return None;
+            }
+            self.element.text(VALUE)
         }
     }
 

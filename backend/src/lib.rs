@@ -30,7 +30,8 @@ mod managers;
 mod notices;
 mod overlay;
 mod paste_tx;
-pub mod portable;
+mod portable;
+mod post_paste_watch;
 pub use handy_secrets as secrets;
 mod secure_input;
 mod settings;
@@ -208,6 +209,7 @@ fn initialize_core_logic(app_handle: &Backend) {
         }
     });
     app_handle.manage(tray::TrayState::new());
+    app_handle.manage(Arc::new(post_paste_watch::PostPasteWatcher::new()));
     app_handle.manage(TranscriptionJobManager::new(app_handle));
     let tts_manager = Arc::new(voice::TtsManager::new(app_handle.clone()));
     let voice_session = Arc::new(voice::VoiceSessionManager::new(

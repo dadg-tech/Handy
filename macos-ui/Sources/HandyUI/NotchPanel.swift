@@ -160,6 +160,10 @@ enum NotchLayout {
                 }
             }
             return pill(total)
+        case .correctionSuggestion:
+            let suggestion = state.correctionSuggestion
+            let text = "\(suggestion?.mistaken ?? "") → \(suggestion?.corrected ?? "")"
+            return pill(124 + min(220, width(text)))
         }
     }
 

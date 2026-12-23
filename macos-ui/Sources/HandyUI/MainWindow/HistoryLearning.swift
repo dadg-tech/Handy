@@ -124,4 +124,20 @@ extension ControlApiClient {
     func undoHistoryCorrection(_ id: String) async throws -> [HistoryLearnedCorrection] {
         try await post(Self.historyLearningPath, body: ["action": "undo", "id": id])
     }
+
+    func acceptPassiveCorrection(id: String? = nil) async throws -> [HistoryLearnedCorrection] {
+        struct Request: Encodable {
+            let action = "accept_passive"
+            let id: String?
+        }
+        return try await post(Self.historyLearningPath, body: Request(id: id))
+    }
+
+    func dismissPassiveCorrection(id: String? = nil) async throws -> [HistoryLearnedCorrection] {
+        struct Request: Encodable {
+            let action = "dismiss_passive"
+            let id: String?
+        }
+        return try await post(Self.historyLearningPath, body: Request(id: id))
+    }
 }

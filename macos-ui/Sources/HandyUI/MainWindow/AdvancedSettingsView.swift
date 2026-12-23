@@ -221,6 +221,11 @@ struct AdvancedSettingsView: View {
                 value: state.settings?.privacyModeRamOnly ?? false
             )
             toggleRow(
+                t("Passive Correction Learning"),
+                key: "passive_correction_learning_enabled",
+                value: state.settings?.passiveCorrectionLearningEnabled ?? true
+            )
+            toggleRow(
                 t("Redact Secrets Before LLM"),
                 key: "redact_secrets_before_llm",
                 value: state.settings?.redactSecretsBeforeLlm ?? true
@@ -228,9 +233,12 @@ struct AdvancedSettingsView: View {
         } header: {
             Text(t("Clipboard & Privacy"))
         } footer: {
-            Text(t("RAM-only mode keeps recordings and transcripts in memory. Redaction strips credentials and secrets before text is sent to a post-processing provider."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(t("RAM-only mode keeps recordings and transcripts in memory. Redaction strips credentials and secrets before text is sent to a post-processing provider."))
+                Text(t("After a dictation is pasted, briefly watch for a corrected word or term and offer to add it to replacements. This is disabled in RAM-only mode and secure input."))
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
     }
 

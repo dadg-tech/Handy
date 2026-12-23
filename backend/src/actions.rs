@@ -1388,6 +1388,7 @@ async fn send_partial_chunks(
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &EngineContext, binding_id: &str, _shortcut_str: &str) {
         let (_starting, session) = RecordingStart::begin();
+        crate::post_paste_watch::cancel(app);
         clear_dictation_session();
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
@@ -2500,6 +2501,7 @@ fn paste_dictation(
     guard: &utils::PasteGuard,
     selected_text: Option<&str>,
 ) -> Result<utils::PasteOutcome, String> {
+    crate::post_paste_watch::cancel(&app);
     let mut last = LAST_DICTATION
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -2522,13 +2524,28 @@ fn paste_dictation(
             && crate::clipboard::sends_keys(settings.paste_method))
         .then(CommandTarget::capture)
         .flatten();
-        let outcome = utils::paste_with_settings_locked(text, app, settings, guard, selected_text);
+        let outcome =
+            utils::paste_with_settings_locked(text, app.clone(), settings, guard, selected_text);
         if outcome == Ok(utils::PasteOutcome::Pasted)
             && settings.paste_method != crate::settings::PasteMethod::None
         {
             let confirmed =
                 command_target.and_then(|target| VerifiedInsertion::confirm(&target, &pasted_text));
             remember_verified_insertion(confirmed);
+            if remember
+                && crate::clipboard::sends_keys(settings.paste_method)
+                && !pasted_text.is_empty()
+                && settings.passive_correction_learning_enabled
+                && !settings.privacy_mode_ram_only
+                && !crate::secure_input::is_enabled_now()
+            {
+                let project = target
+                    .as_ref()
+                    .and_then(|context| context.document_path())
+                    .and_then(|document| crate::post_paste_watch::project_root(&document))
+                    .and_then(|root| root.to_str().map(str::to_owned));
+                crate::post_paste_watch::start(app.clone(), pasted_text.clone(), project);
+            }
         }
         if remember
             && settings.paste_method != crate::settings::PasteMethod::None

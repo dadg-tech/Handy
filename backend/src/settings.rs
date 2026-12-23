@@ -604,6 +604,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub privacy_mode_ram_only: bool,
     #[serde(default = "default_true")]
+    pub passive_correction_learning_enabled: bool,
+    #[serde(default = "default_true")]
     pub redact_secrets_before_llm: bool,
 
     #[serde(default)]
@@ -1303,6 +1305,7 @@ pub fn get_default_settings() -> AppSettings {
         mid_recording_partial_send: false,
         partial_send_pause_ms: default_partial_send_pause_ms(),
         privacy_mode_ram_only: false,
+        passive_correction_learning_enabled: true,
         redact_secrets_before_llm: true,
 
         replacement_rules: Vec::new(),

@@ -11,6 +11,7 @@ enum HudContent: Equatable, Sendable {
     case completed
     case live
     case recording
+    case correctionSuggestion
 }
 
 /// Projects `UiSnapshot` + SSE envelopes into HUD-facing state, including a
@@ -38,11 +39,15 @@ final class HudState {
 
     /// Fired when visibility, layout mode, or live text/phase changes.
     var onLayoutChange: (() -> Void)?
+    var onCorrectionSuggestionExpired: ((String) -> Void)?
 
     @ObservationIgnored private var barTargets = Array(repeating: Float.zero, count: barCount)
     @ObservationIgnored private var lastTick: TimeInterval = 0
     @ObservationIgnored private var noiseFloor: Float = 0.009
     @ObservationIgnored private var completionTask: Task<Void, Never>?
+    @ObservationIgnored private var correctionTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledCorrectionID: String?
+    private var dismissedCorrectionSuggestionID: String?
     private(set) var showingCompletion = false
     private(set) var waveformInterval: TimeInterval?
     var motionEnabled = true {
@@ -60,6 +65,11 @@ final class HudState {
     var voiceActive: Bool { snapshot.voiceActive }
     var noticeVisible: Bool {
         !noticeDismissedLocally && !snapshot.noticeCleared && snapshot.noticeCode != nil
+    }
+    var correctionSuggestion: CorrectionSuggestion? {
+        guard let suggestion = snapshot.pendingCorrectionSuggestion,
+              suggestion.id != dismissedCorrectionSuggestionID else { return nil }
+        return suggestion
     }
     var isRecordingLike: Bool {
         switch snapshot.phase {
@@ -101,6 +111,7 @@ final class HudState {
         if snapshot.voiceActive { return true }
         if snapshot.secureInput { return !secureDismissed }
         if noticeVisible { return true }
+        if correctionSuggestion != nil && !isRecordingLike && !isWorking { return true }
         if overlayHidesDictationHud { return false }
         if showingCompletion { return true }
         if snapshot.phase == "completed" { return false }
@@ -129,10 +140,13 @@ final class HudState {
         if !shouldShowHud { return .hidden }
         if snapshot.voiceActive { return .voice }
         if snapshot.secureInput { return .secure }
-        if showingCompletion && !noticeVisible { return .completed }
         if noticeVisible && !isRecordingLike && !isWorking && previewText.isEmpty {
             return .notice
         }
+        if correctionSuggestion != nil && !isRecordingLike && !isWorking {
+            return .correctionSuggestion
+        }
+        if showingCompletion && !noticeVisible { return .completed }
         if isWorking && previewText.isEmpty && translatedText.isEmpty {
             return .working
         }
@@ -217,6 +231,48 @@ final class HudState {
 
     func dismissSecureWarning() {
         secureDismissed = true
+        notifyLayoutChange()
+    }
+
+    func dismissCorrectionSuggestionLocally(id: String? = nil) {
+        let target = id ?? snapshot.pendingCorrectionSuggestion?.id
+        if let target {
+            dismissedCorrectionSuggestionID = target
+        }
+        cancelCorrectionSuggestionTimer()
+        notifyLayoutChange()
+    }
+
+    private func cancelCorrectionSuggestionTimer() {
+        correctionTask?.cancel()
+        correctionTask = nil
+    }
+
+    private func syncCorrectionSuggestionTimer() {
+        let id = snapshot.pendingCorrectionSuggestion?.id
+        if id != scheduledCorrectionID {
+            cancelCorrectionSuggestionTimer()
+            scheduledCorrectionID = id
+            if id == nil || dismissedCorrectionSuggestionID != id {
+                dismissedCorrectionSuggestionID = nil
+            }
+        }
+        guard let id, id != dismissedCorrectionSuggestionID, correctionTask == nil else { return }
+        correctionTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self else { return }
+            self.expireCorrectionSuggestion(id: id)
+        }
+    }
+
+    private func expireCorrectionSuggestion(id: String) {
+        guard snapshot.pendingCorrectionSuggestion?.id == id else {
+            correctionTask = nil
+            return
+        }
+        dismissedCorrectionSuggestionID = id
+        correctionTask = nil
+        onCorrectionSuggestionExpired?(id)
         notifyLayoutChange()
     }
 
@@ -309,6 +365,7 @@ final class HudState {
         instanceId = snap.instanceId
         lastRevision = snap.revision
         reconcileNoticeDismissal()
+        syncCorrectionSuggestionTimer()
         if !waveformAnimating { resetWaveform() }
     }
 
@@ -345,6 +402,10 @@ final class HudState {
             snapshot.dictation = nil
             snapshot.noticeCode = nil
             snapshot.noticeCleared = true
+            snapshot.pendingCorrectionSuggestion = nil
+            cancelCorrectionSuggestionTimer()
+            scheduledCorrectionID = nil
+            dismissedCorrectionSuggestionID = nil
             cancelCompletion()
             resetAudio()
         }
@@ -472,11 +533,14 @@ final class HudState {
             snapshot.hermesPendingCount = pendingCount
             snapshot.hermesApprovalId = approvalId
             snapshot.hermesSummary = summary
+        case .correctionSuggestion(let suggestion):
+            snapshot.pendingCorrectionSuggestion = suggestion
         case .settingsChanged, .openWindow(_, _), .historyChanged, .noticesChanged,
              .voiceUiChanged, .voiceDraft, .modelStateChanged, .modelDownloadProgress(_, _, _):
             break
         }
         if noticeVisible || snapshot.secureInput || voiceActive { cancelCompletion() }
+        syncCorrectionSuggestionTimer()
         if !waveformAnimating { resetWaveform() }
     }
 

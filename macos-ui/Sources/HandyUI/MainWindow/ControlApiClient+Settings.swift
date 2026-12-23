@@ -459,6 +459,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
     var historyLimit: Int
     var recordingRetentionPeriod: String
     var privacyModeRamOnly: Bool
+    var passiveCorrectionLearningEnabled: Bool
     var redactSecretsBeforeLlm: Bool
     var controlApiEnabled: Bool
     var controlApiPort: Int
@@ -515,6 +516,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         case historyLimit = "history_limit"
         case recordingRetentionPeriod = "recording_retention_period"
         case privacyModeRamOnly = "privacy_mode_ram_only"
+        case passiveCorrectionLearningEnabled = "passive_correction_learning_enabled"
         case redactSecretsBeforeLlm = "redact_secrets_before_llm"
         case controlApiEnabled = "control_api_enabled"
         case controlApiPort = "control_api_port"
@@ -559,6 +561,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         historyLimit = 5
         recordingRetentionPeriod = "preserve_limit"
         privacyModeRamOnly = false
+        passiveCorrectionLearningEnabled = true
         redactSecretsBeforeLlm = true
         controlApiEnabled = true
         controlApiPort = 18423
@@ -604,6 +607,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         historyLimit = try container.decodeIfPresent(Int.self, forKey: .historyLimit) ?? 5
         recordingRetentionPeriod = try container.decodeIfPresent(String.self, forKey: .recordingRetentionPeriod) ?? "preserve_limit"
         privacyModeRamOnly = try container.decodeIfPresent(Bool.self, forKey: .privacyModeRamOnly) ?? false
+        passiveCorrectionLearningEnabled = try container.decodeIfPresent(Bool.self, forKey: .passiveCorrectionLearningEnabled) ?? true
         redactSecretsBeforeLlm = try container.decodeIfPresent(Bool.self, forKey: .redactSecretsBeforeLlm) ?? true
         controlApiEnabled = try container.decodeIfPresent(Bool.self, forKey: .controlApiEnabled) ?? true
         controlApiPort = try container.decodeIfPresent(Int.self, forKey: .controlApiPort) ?? 18423

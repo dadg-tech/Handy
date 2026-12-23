@@ -49,6 +49,40 @@ struct EventDecodingTests {
         #expect(level.seq == 3)
     }
 
+    @MainActor
+    @Test func decodesCorrectionSuggestionAndShowsPillOnlyOutsideDictationChrome() throws {
+        let json = #"{"type":"correction_suggestion","suggestion":{"id":"s1","mistaken":"hand tea","corrected":"Handy","history_id":7,"project":null}}"#
+        let event = try HandyJSON.decoder.decode(UiEvent.self, from: Data(json.utf8))
+        guard case .correctionSuggestion(let suggestion) = event else {
+            Issue.record("expected correction suggestion event")
+            return
+        }
+        #expect(suggestion?.id == "s1")
+        #expect(suggestion?.mistaken == "hand tea")
+        #expect(suggestion?.corrected == "Handy")
+        #expect(suggestion?.historyId == 7)
+        let roundTrip = try HandyJSON.decoder.decode(
+            UiEvent.self, from: try HandyJSON.encoder.encode(event)
+        )
+        #expect(roundTrip == event)
+
+        let hud = HudState()
+        var snap = UiSnapshot.idle(instanceId: "one")
+        snap.pendingCorrectionSuggestion = suggestion
+        hud.apply(snapshot: snap)
+        #expect(hud.hudContent == .correctionSuggestion)
+        #expect(NotchLayout.hudSize(for: hud).width > NotchLayout.compactSize.width)
+        snap.phase = "recording"
+        snap.overlayState = "recording"
+        hud.apply(snapshot: snap)
+        #expect(hud.hudContent != .correctionSuggestion)
+        snap.phase = "idle"
+        snap.overlayState = nil
+        snap.pendingCorrectionSuggestion = nil
+        hud.apply(snapshot: snap)
+        #expect(hud.hudContent == .hidden)
+    }
+
     @Test func overlayPlacementAndStyleParsing() {
         #expect(OverlayPlacement.parse("bottom") == .bottom)
         #expect(OverlayPlacement.parse("top") == .top)
