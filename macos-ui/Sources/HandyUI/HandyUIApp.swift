@@ -370,7 +370,9 @@ final class HandyAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if !HANDY_PREVIEW
 @main
+#endif
 enum HandyUIEntryPoint {
     @MainActor
     static func main() {

@@ -64,14 +64,6 @@ struct AboutView: View {
                         .frame(maxWidth: 380)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-
-                Button(role: .destructive) {
-                    NSApp.terminate(nil)
-                } label: {
-                    Text(t("Quit Handy"))
-                        .frame(minWidth: 120)
-                }
-                .buttonStyle(RosePillButtonStyle(tone: .destructive))
             }
             .padding(.horizontal, 32)
             .padding(.vertical, 36)
@@ -84,17 +76,11 @@ struct AboutView: View {
     }
 
     private var appIcon: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(RosePalette.color(0xA3DFEF))
-                .frame(width: 96, height: 96)
-                .shadow(color: Color.black.opacity(0.16), radius: 12, x: 0, y: 6)
-            Image(systemName: "waveform")
-                .font(.system(size: 40, weight: .semibold))
-                .foregroundStyle(RosePalette.color(0x092F43))
-                .accessibilityHidden(true)
-        }
-        .accessibilityLabel(t("Handy app icon"))
+        Image(nsImage: NSApp.applicationIconImage)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 112, height: 112)
+            .accessibilityLabel(t("Handy app icon"))
     }
 
     private var runtimeCard: some View {

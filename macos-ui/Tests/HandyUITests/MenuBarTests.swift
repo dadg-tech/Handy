@@ -5,6 +5,15 @@ import Testing
 @MainActor
 @Suite("Menu bar controls")
 struct MenuBarTests {
+    @Test func hintsMatchMenuCommands() {
+        #expect(MenuShortcuts.voiceStudio.menuKey == MainWindowSection.voiceMode.viewMenuKey)
+        #expect(MenuShortcuts.voiceStudio.menuHint == "⌘1")
+        #expect(MenuShortcuts.settings.menuHint == "⌘,")
+        #expect(MenuShortcuts.quit.menuHint == "⌘Q")
+        #expect(MenuShortcuts.copyLast.menuHint == "⇧⌘C")
+        #expect(MenuShortcuts.searchRecents.menuHint == "⌘F")
+    }
+
     @Test func staleReadCannotOverwriteNewSession() async throws {
         let gate = RefreshGate<Int>()
         let (started, ready) = AsyncStream<Void>.makeStream()

@@ -42,6 +42,7 @@ final class HudState {
     var onCorrectionSuggestionExpired: ((String) -> Void)?
 
     @ObservationIgnored private var barTargets = Array(repeating: Float.zero, count: barCount)
+    @ObservationIgnored private var barVelocities = Array(repeating: Float.zero, count: barCount)
     @ObservationIgnored private var lastTick: TimeInterval = 0
     @ObservationIgnored private var noiseFloor: Float = 0.009
     @ObservationIgnored private var completionTask: Task<Void, Never>?
@@ -156,8 +157,7 @@ final class HudState {
         return .recording
     }
 
-    /// Waveform bars tick while recording/locked. Voice Mode uses the orb
-    /// timeline instead, and only while speech or mic energy is present.
+    /// Waveform bars tick while recording or locked. Voice Studio has its own orb timeline.
     var waveformAnimating: Bool {
         guard motionEnabled, shouldShowHud else { return false }
         if snapshot.voiceActive { return false }
@@ -167,9 +167,13 @@ final class HudState {
         return isRecordingLike
     }
 
-    var voiceOrbAnimating: Bool {
-        guard motionEnabled, snapshot.voiceActive, !snapshot.voicePaused else { return false }
-        return snapshot.voiceSpeaking || snapshot.ttsSpeaking || micRMS > 0
+    var voiceOrbPhase: VoiceOrbPhase {
+        VoiceOrbPhase(active: snapshot.voiceActive, paused: snapshot.voicePaused,
+                      speaking: snapshot.voiceSpeaking || snapshot.ttsSpeaking, status: snapshot.voiceStatus)
+    }
+
+    var voiceSymbolAnimating: Bool {
+        motionEnabled && voiceOrbPhase.animatesMenuSymbol(level: micRMS)
     }
 
     var noticeTitle: String {
@@ -288,11 +292,10 @@ final class HudState {
         }
     }
 
+    var completionLabel: String { t("Done") }
+
     var voiceStatusLabel: String {
-        if snapshot.voicePaused { return t("Paused") }
-        if snapshot.voiceSpeaking || snapshot.ttsSpeaking { return t("Speaking") }
-        if snapshot.voiceStatus == "thinking" { return t("Thinking") }
-        if snapshot.voiceActive { return t("Listening") }
+        if snapshot.voiceActive { return t(voiceOrbPhase.rawValue.capitalized) }
         return snapshot.voiceStatus.map { t.mode($0) } ?? t("Voice")
     }
 
@@ -416,10 +419,11 @@ final class HudState {
         guard let interval = waveformInterval else { return }
         let dt = Float(lastTick == 0 ? interval : min(0.1, max(0, now - lastTick)))
         lastTick = now
-        let alpha = 1 - exp(-dt / 0.08)
+        let decay = exp(-24 * dt)
         var settling = false
         InterfacePerformance.measure("Waveform tick", budget: InterfacePerformance.mainThreadBudget) {
-            Self.interpolate(&waveformBars, toward: barTargets, alpha: alpha, settling: &settling)
+            Self.interpolate(&waveformBars, velocities: &barVelocities, toward: barTargets,
+                             dt: dt, decay: decay, settling: &settling)
         }
         if !settling {
             waveformInterval = nil
@@ -427,14 +431,21 @@ final class HudState {
         }
     }
 
-    private static func interpolate(_ bars: inout [Float], toward targets: [Float], alpha: Float, settling: inout Bool) {
+    // Attack on the first frame. Release follows a critically damped spring
+    // integrated analytically, so changing the tick rate preserves velocity.
+    private static func interpolate(_ bars: inout [Float], velocities: inout [Float], toward targets: [Float],
+                                    dt: Float, decay: Float, settling: inout Bool) {
         for index in bars.indices {
-            let delta = targets[index] - bars[index]
-            if abs(delta) > 0.005 {
-                bars[index] += delta * alpha
-                settling = true
-            } else {
+            let distance = bars[index] - targets[index]
+            if distance <= 0.005 {
                 bars[index] = targets[index]
+                velocities[index] = 0
+            } else {
+                let slope = velocities[index] + 24 * distance
+                let remaining = (distance + slope * dt) * decay
+                bars[index] = targets[index] + max(0, remaining)
+                velocities[index] = remaining > 0 ? (velocities[index] - 24 * slope * dt) * decay : 0
+                settling = true
             }
         }
     }
@@ -451,6 +462,7 @@ final class HudState {
         waveformInterval = nil
         lastTick = 0
         waveformBars = Array(repeating: 0, count: Self.barCount)
+        barVelocities = Array(repeating: 0, count: Self.barCount)
     }
 
     private func cancelCompletion() {
@@ -464,7 +476,7 @@ final class HudState {
         guard !overlayHidesDictationHud, !noticeVisible, !snapshot.secureInput, !voiceActive else { return }
         showingCompletion = true
         completionTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(550))
+            try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled, let self else { return }
             showingCompletion = false
             completionTask = nil

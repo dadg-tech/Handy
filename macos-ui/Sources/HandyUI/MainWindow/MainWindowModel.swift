@@ -13,6 +13,7 @@ enum MainWindowSection: String, CaseIterable, Identifiable, Hashable, Sendable {
     case postProcessing
     case automation
     case voiceMode
+    case appearance
     case advanced
     case debug
     case about
@@ -28,6 +29,7 @@ enum MainWindowSection: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .postProcessing: return "Post-Processing"
         case .automation: return "Automation"
         case .voiceMode: return "Voice Studio"
+        case .appearance: return "Appearance"
         case .advanced: return "Advanced"
         case .debug: return "Debug"
         case .about: return "About"
@@ -43,6 +45,7 @@ enum MainWindowSection: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .postProcessing: return "wand.and.stars"
         case .automation: return "bolt"
         case .voiceMode: return "waveform.circle"
+        case .appearance: return "circle.lefthalf.filled"
         case .advanced: return "slider.horizontal.3"
         case .debug: return "ladybug"
         case .about: return "info.circle"
@@ -62,8 +65,11 @@ enum MainWindowSection: String, CaseIterable, Identifiable, Hashable, Sendable {
             return .postProcessing
         case "automation":
             return .automation
-        case "voice-canvas", "voice_canvas", "voice-mode", "voice_mode", "voicemode":
+        case "voice-studio", "voice_studio", "voicestudio",
+             "voice-canvas", "voice_canvas", "voice-mode", "voice_mode", "voicemode":
             return .voiceMode
+        case "appearance":
+            return .appearance
         case "advanced":
             return .advanced
         case "debug":
@@ -80,16 +86,16 @@ enum MainWindowSection: String, CaseIterable, Identifiable, Hashable, Sendable {
 
 enum SidebarGroup: String, CaseIterable, Identifiable {
     case workspace = "Workspace"
-    case intelligence = "Intelligence"
-    case preferences = "Preferences"
+    case dictation = "Dictation"
+    case application = "Application"
 
     var id: String { rawValue }
 
     func sections(debugMode: Bool) -> [MainWindowSection] {
         switch self {
-        case .workspace: [.voiceMode, .history, .models, .meetings]
-        case .intelligence: [.postProcessing, .automation]
-        case .preferences: debugMode ? [.general, .advanced, .debug, .about] : [.general, .advanced, .about]
+        case .workspace: [.voiceMode, .history, .meetings]
+        case .dictation: [.general, .models, .postProcessing, .automation]
+        case .application: debugMode ? [.appearance, .advanced, .debug, .about] : [.appearance, .advanced, .about]
         }
     }
 }
@@ -475,8 +481,42 @@ final class MainWindowModel {
             if historyNeedsRefresh { await refreshHistory(client: client) }
         case .models:
             await refreshModels(client: client, force: false)
-        case .meetings, .postProcessing, .automation, .voiceMode, .advanced, .debug, .about:
+        case .meetings, .postProcessing, .automation, .voiceMode, .appearance, .advanced, .debug, .about:
             break
+        }
+    }
+
+    private(set) var recovering = false
+
+    // Reload reads only. Retrying a failed write, import or deletion requires a new user action.
+    func recover(client: ControlApiClient) async {
+        guard !recovering else { return }
+        recovering = true
+        defer { recovering = false }
+        guard connected else {
+            await client.retryConnection()
+            return
+        }
+        let section = selectedSection
+        await refreshSettings(client: client)
+        guard lastError == nil, visibleSection == section, !Task.isCancelled else { return }
+        switch section {
+        case .general: await refreshAudioDevices(client: client)
+        case .history: await refreshHistory(client: client)
+        case .models: await refreshModels(client: client)
+        case .meetings:
+            await meetings.refreshList(client: client)
+            await meetings.refreshDetail(client: client)
+        case .voiceMode: await voice.refresh(client: client)
+        case .automation: await automation.refresh(client: client)
+        case .debug: await debug.refresh(client: client)
+        case .about: await about.refresh(client: client)
+        case .postProcessing:
+            // A full refresh replaces the user's draft fields.
+            if postProcessing.settings == nil { await postProcessing.refresh(client: client) }
+        case .advanced:
+            if advanced.settings == nil { await advanced.refresh(client: client) }
+        case .appearance: break
         }
     }
 

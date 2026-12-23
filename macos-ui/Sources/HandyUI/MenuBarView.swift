@@ -49,23 +49,26 @@ struct MenuBarView: View {
             MenuBarRecents(menu: menu, client: client)
             Rectangle().fill(palette.hairline).frame(height: 1)
             HStack(spacing: 4) {
-                Button(t("Voice Canvas") + " ⌘1") { openWindow(target: "voice-canvas") }
-                    .keyboardShortcut("1", modifiers: .command)
-                    .accessibilityLabel(t("Voice Canvas"))
+                let studio = MainWindowSection.voiceMode
+                Button(t(studio.title) + " " + MenuShortcuts.voiceStudio.menuHint) {
+                    openWindow(target: "voice-canvas")
+                }
+                .keyboardShortcut(MenuShortcuts.voiceStudio)
+                .accessibilityLabel(t("Open Voice Studio"))
                 Spacer(minLength: 0)
                 Button { openWindow(target: "settings") } label: {
-                    Text(t("Settings") + " ⌘,")
+                    Text(t("Settings") + " " + MenuShortcuts.settings.menuHint)
                 }
                 .accessibilityLabel(t("Settings"))
-                .keyboardShortcut(",", modifiers: .command)
-                .help(t("Settings") + "  ⌘,")
+                .keyboardShortcut(MenuShortcuts.settings)
+                .help(t("Settings") + "  " + MenuShortcuts.settings.menuHint)
                 Spacer(minLength: 0)
                 Button { NSApp.terminate(nil) } label: {
-                    Text(t("Quit") + " ⌘Q").foregroundStyle(.secondary)
+                    Text(t("Quit") + " " + MenuShortcuts.quit.menuHint).foregroundStyle(.secondary)
                 }
-                .keyboardShortcut("q", modifiers: .command)
+                .keyboardShortcut(MenuShortcuts.quit)
                 .accessibilityLabel(t("Quit Handy"))
-                .help(t("Quit Handy") + "  ⌘Q")
+                .help(t("Quit Handy") + "  " + MenuShortcuts.quit.menuHint)
             }
             .buttonStyle(MenuBarHoverButtonStyle())
             .lineLimit(1)
@@ -88,7 +91,7 @@ struct MenuBarView: View {
         let color = palette.action
         let shape = RoundedRectangle(cornerRadius: RoseGlass.inner)
         let key = voice ? "voice_mode" : menu.dictationBinding
-        let title = voice ? t("Voice Tile") : t(active ? "Dictating" : "Dictate")
+        let title = voice ? t(active ? "End conversation" : "Start conversation") : t(active ? "Dictating" : "Dictate")
         return Button {
             Task {
                 await menu.perform(voice ? .voice : .dictate) {
@@ -134,12 +137,12 @@ struct MenuBarView: View {
                 shape.fill(color.opacity(active ? 0.15 : 0.06))
                 shape.strokeBorder(color.opacity(active || palette.increasedContrast ? 0.72 : 0.32))
             }
-            .modifier(RoseHoverCard(tint: color, cornerRadius: RoseGlass.inner))
+            .modifier(RoseHoverCard(sheen: true, tint: color, cornerRadius: RoseGlass.inner))
             .contentShape(shape)
         }
         .buttonStyle(RoseCardButtonStyle())
-        .accessibilityHint(active ? t("Stop") : title)
-        .help(active ? t("Stop") + " · " + title : title)
+        .accessibilityHint(voice ? t(MainWindowSection.voiceMode.title) : t(active ? "Stop" : "Dictate"))
+        .help(voice ? title : (active ? t("Stop") + " · " + title : title))
     }
 
     @ViewBuilder
@@ -172,7 +175,7 @@ private struct MenuVoiceSymbol: View {
 
     var body: some View {
         Image(systemName: "waveform.circle")
-            .symbolEffect(.variableColor.iterative, isActive: motion.enabled && hud.voiceOrbAnimating)
+            .symbolEffect(.variableColor.iterative, isActive: motion.enabled && hud.voiceSymbolAnimating)
     }
 }
 

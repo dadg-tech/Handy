@@ -38,7 +38,11 @@ struct RoseGlassTests {
         let english = L10n(language: .en)
         let russian = L10n(language: .ru)
         let surfaces = MainWindowSection.allCases.map(\.title) + SidebarGroup.allCases.map(\.rawValue)
-            + ["Secure Input", "Voice Canvas", "Recent Dictations", "Dictate", "App Language",
+            + ["Secure Input", "Open Voice Studio", "Recent Dictations", "Dictate", "App Language",
+               "Tools", "History Tools", "Hide Timed Transcript", "Model Actions",
+               "Retry Connection", "Open Logs Folder", "Connection Options",
+               "Turn on Handy in System Settings, then return here and recheck.",
+               "Theme", "Startup & Menu Bar", "Start conversation", "End conversation",
                "Appearance", "Active Engine", "Finish Setup", "Live Plan", "Diagram",
                "Select Model", "No Downloaded Models", "Unload Model", "Manage Models…"]
         for key in surfaces {
@@ -60,6 +64,19 @@ struct RoseGlassTests {
             #expect(en != ru)
         }
         #expect(ShortcutKeyFormatter.displayName(for: "option+space", language: .ru) == "⌥ Пробел")
+    }
+
+    @Test func legacyVoiceShortcutUsesStudioNameAndLocalizedPaneTitles() {
+        var shortcut = ShortcutBindingInfo(id: "voice_mode", name: "Voice Mode", description: "Legacy",
+                                           defaultBinding: "option+shift+v", currentBinding: "option+shift+v")
+        let t = L10n(language: .ru)
+        #expect(shortcut.displayName == "Voice Studio")
+        #expect(t(shortcut.displayName) == "Голосовая студия")
+        #expect(t(shortcut.displayDescription) != shortcut.displayDescription)
+        #expect(VoiceModePane.allCases.map { t($0.title) } == ["Холст", "Настройки"])
+        shortcut.id = "custom"
+        #expect(shortcut.displayName == shortcut.name)
+        #expect(shortcut.displayDescription == shortcut.description)
     }
 
     @MainActor @Test func settingsChangeAcrossSurfaces() throws {
@@ -86,10 +103,15 @@ struct RoseGlassTests {
     }
 
     @MainActor @Test func groupedSidebarAndDebugFallback() {
-        #expect(SidebarGroup.workspace.sections(debugMode: false) == [.voiceMode, .history, .models, .meetings])
-        #expect(SidebarGroup.intelligence.sections(debugMode: false) == [.postProcessing, .automation])
-        #expect(SidebarGroup.preferences.sections(debugMode: false) == [.general, .advanced, .about])
-        #expect(SidebarGroup.preferences.sections(debugMode: true) == [.general, .advanced, .debug, .about])
+        #expect(SidebarGroup.workspace.sections(debugMode: false) == [.voiceMode, .history, .meetings])
+        #expect(SidebarGroup.dictation.sections(debugMode: false) == [.general, .models, .postProcessing, .automation])
+        #expect(SidebarGroup.application.sections(debugMode: false) == [.appearance, .advanced, .about])
+        #expect(SidebarGroup.application.sections(debugMode: true) == [.appearance, .advanced, .debug, .about])
+        for debug in [true, false] {
+            let pages = SidebarGroup.allCases.flatMap { $0.sections(debugMode: debug) }
+            #expect(pages.count == Set(pages).count)
+            #expect(Set(pages) == Set(MainWindowSection.allCases.filter { debug || $0 != .debug }))
+        }
         let window = MainWindowModel()
         window.settings = SettingsPayload(debugMode: false)
         window.applyWindowTarget("debug")
@@ -235,6 +257,8 @@ struct RoseGlassTests {
         #expect(ShortcutKeyFormatter.captureLabel("option+shift", language: .ru) == "⌥ ⇧")
         let t = L10n(language: .ru)
         for key in ["Add a modifier key", "Permissions", "Choose a Speech Model",
+                    "Record Shortcut", "Reset", "Not Set",
+                    "Click a shortcut to change it. Global shortcuts pause while you record a new one.",
                     "Download a model and select it to start dictating.",
                     "The model download failed. Please try again.", "Could not select this speech model.",
                     "Could not finish setup. Please try again.", "Could not read permission status."] {
@@ -266,6 +290,17 @@ struct RoseGlassTests {
             let ink = color.resolve(in: environment)
             return 0.2126 * ink.linearRed + 0.7152 * ink.linearGreen + 0.0722 * ink.linearBlue
         }
+        for palette in [light, dark] {
+            for background in [palette.cardFill, palette.canvas] {
+                let surface = luminance(background)
+                let text = luminance(palette.supportingText)
+                #expect((max(text, surface) + 0.05) / (min(text, surface) + 0.05) >= 4.5)
+            }
+            let card = luminance(palette.cardFill)
+            let track = luminance(palette.inactiveSwitchTrack)
+            #expect((max(card, track) + 0.05) / (min(card, track) + 0.05) >= 3)
+            #expect(1.05 / (track + 0.05) >= 3)
+        }
         let lightRoseText = RosePalette.color(light.rgb(.roseDeep))
         let darkRoseText = RosePalette.color(dark.rgb(.rose))
         #expect((luminance(light.canvas) + 0.05) / (luminance(lightRoseText) + 0.05) >= 4.5)
@@ -284,8 +319,9 @@ struct RoseGlassTests {
         }
         let banner = blend(amber, over: light.canvas, opacity: 0.10)
         #expect((luminance(banner) + 0.05) / (luminance(amber) + 0.05) >= 4.5)
-        let hud = RosePalette.color(0x08070D)
-        let cancel = blend(.white, over: hud, opacity: HudGlass.symbolOpacity * HudGlass.idleControlOpacity)
+        let hud = HudGlass.background
+        let cancel = HudGlass.symbol
+        #expect(cancel.resolve(in: environment).opacity == 1)
         #expect((luminance(cancel) + 0.05) / (luminance(hud) + 0.05) >= 4.5)
         let opaque = RosePalette(colorScheme: .light, reduceTransparency: true)
         #expect(opaque.cardFill.resolve(in: EnvironmentValues()).opacity == 1)
@@ -297,6 +333,7 @@ struct RoseGlassTests {
         for scheme in [ColorScheme.light, .dark] {
             let base = RosePalette(colorScheme: scheme, reduceTransparency: false)
             let high = RosePalette(colorScheme: scheme, reduceTransparency: false, increasedContrast: true)
+            #expect(high.supportingText == high.label)
             #expect(high.cardFill.resolve(in: env).opacity == 1)
             #expect(high.cardBorder.resolve(in: env).opacity > base.cardBorder.resolve(in: env).opacity)
             #expect(high.hairline.resolve(in: env).opacity > base.hairline.resolve(in: env).opacity)

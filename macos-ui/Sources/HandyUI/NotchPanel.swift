@@ -39,6 +39,7 @@ final class NotchChrome {
 
 @MainActor
 enum NotchLayout {
+    static let morph = Animation.spring(duration: 0.32, bounce: 0.16)
     static let compactSize = NSSize(width: 196, height: 40)
     static let liveWidth: CGFloat = 400
     static let liveMaxHeight: CGFloat = 160
@@ -127,7 +128,7 @@ enum NotchLayout {
         case .hidden:
             return compactSize
         case .completed:
-            return pill(64)
+            return pill(50 + width(state.completionLabel, weight: .semibold))
         case .voice:
             let title = width(state.voiceStatusLabel, weight: .semibold)
             let mode = width(t.mode(state.snapshot.voiceMode), size: 11, weight: .regular)
@@ -183,6 +184,18 @@ enum NotchLayout {
         return visibleFrame.maxY - height - externalTopGap
     }
 
+    static func housingWidth(for screen: NSScreen) -> CGFloat {
+        guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea else {
+            return compactSize.width
+        }
+        return max(0, right.minX - left.maxX)
+    }
+
+    static func tuckedFrame(for frame: NSRect, inset: CGFloat, housingWidth: CGFloat) -> NSRect {
+        let width = min(frame.width, housingWidth + 2 * NotchSilhouette.ear)
+        return NSRect(x: frame.midX - width / 2, y: frame.maxY - inset, width: width, height: inset)
+    }
+
     static func panelFrame(
         size: NSSize,
         screen: NSScreen,
@@ -190,7 +203,7 @@ enum NotchLayout {
         overlayPosition: OverlayPlacement
     ) -> NSRect {
         let inset = hasNotch ? notchInset(for: screen) : 0
-        let width = size.width
+        let width = hasNotch ? max(size.width, housingWidth(for: screen)) + 2 * NotchSilhouette.ear : size.width
         let height = size.height + inset
         let x = screen.frame.midX - width / 2
         let y = panelOriginY(
@@ -315,9 +328,7 @@ final class NotchPanelController {
         guard lastPanelFrame != frame else { return }
         lastPanelFrame = frame
         if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = NotchLayout.fadeDuration
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            NSAnimationContext.animate(NotchLayout.morph) {
                 panel.animator().setFrame(frame, display: true)
             }
         } else {
@@ -347,6 +358,14 @@ final class NotchPanelController {
         if hiding { return }
         hiding = true
         state.motionEnabled = false
+        if chrome.hasNotch, chrome.notchInset > 0, fadeDuration > 0 {
+            let housing = panel.screen.map(NotchLayout.housingWidth(for:)) ?? NotchLayout.compactSize.width
+            let tucked = NotchLayout.tuckedFrame(for: panel.frame, inset: chrome.notchInset, housingWidth: housing)
+            lastPanelFrame = nil
+            NSAnimationContext.animate(.spring(duration: fadeDuration, bounce: 0)) {
+                panel.animator().setFrame(tucked, display: true)
+            }
+        }
         fadePanel(to: 0)
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }

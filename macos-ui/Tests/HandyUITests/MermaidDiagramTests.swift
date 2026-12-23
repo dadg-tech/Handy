@@ -4,6 +4,24 @@ import Testing
 
 @MainActor
 struct MermaidDiagramTests {
+    @Test func gridAndDiagramShareZoomCenterAndPan() {
+        let size = CGSize(width: 600, height: 400)
+        var viewport = MermaidViewport()
+        #expect(viewport.origin(in: size) == .zero)
+        viewport.adjust(factor: 2, drag: CGSize(width: 42, height: -12), in: size)
+        #expect(viewport.origin(in: size) == CGPoint(x: -258, y: -212))
+    }
+
+    @Test func staticDiagramExportRendersWithoutAnAnimationClock() throws {
+        let document = MermaidDocument.cached("graph LR\nA[Speech] --> B[Text]")
+        let canvas = MermaidCanvasView(document: document, animatesFlow: false)
+            .frame(width: 400, height: 200)
+            .environment(\.colorScheme, .light)
+        let image = try #require(ImageRenderer(content: canvas).cgImage)
+        #expect(image.width == 400)
+        #expect(image.height == 200)
+    }
+
     @Test func sourceAndSizeInvalidateIndependently() throws {
         let source = "flowchart LR\nA[Mic] --> B[Model]\nB --> C[Text]"
         let document = MermaidDocument.cached(source)

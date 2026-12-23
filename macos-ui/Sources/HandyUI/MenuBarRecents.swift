@@ -21,10 +21,10 @@ struct MenuBarRecents: View {
                     }
                     Text(t(menu.copiedLast ? "Copied" : "Copy Last Dictation")).fontWeight(.medium)
                     Spacer(minLength: 0)
-                    Text("⇧⌘C").foregroundStyle(.secondary)
+                    Text(MenuShortcuts.copyLast.menuHint).foregroundStyle(.secondary)
                 }
             }
-            .keyboardShortcut("c", modifiers: [.shift, .command])
+            .keyboardShortcut(MenuShortcuts.copyLast)
             .accessibilityLabel(t(menu.copiedLast ? "Copied" : "Copy Last Dictation"))
             .buttonStyle(MenuBarHoverButtonStyle())
             .disabled(!menu.window.hud.connected || menu.pending != nil)
@@ -49,12 +49,12 @@ struct MenuBarRecents: View {
                     menu.recentsExpanded = true
                     focused = true
                 } label: {
-                    HStack(spacing: 4) { Image(systemName: "magnifyingglass"); Text("⌘F") }
+                    HStack(spacing: 4) { Image(systemName: "magnifyingglass"); Text(MenuShortcuts.searchRecents.menuHint) }
                 }
-                .keyboardShortcut("f")
+                .keyboardShortcut(MenuShortcuts.searchRecents)
                 .buttonStyle(MenuBarHoverButtonStyle())
                 .accessibilityLabel(t("Search recent dictations"))
-                .help(t("Search recent dictations") + "  ⌘F")
+                .help(t("Search recent dictations") + "  " + MenuShortcuts.searchRecents.menuHint)
             }
             .foregroundStyle(.secondary)
 

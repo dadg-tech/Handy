@@ -1,4 +1,32 @@
 import AppKit
+import SwiftUI
+
+enum MenuShortcuts {
+    static let voiceStudio = KeyboardShortcut("1")
+    static let settings = KeyboardShortcut(",")
+    static let quit = KeyboardShortcut("q")
+    static let copyLast = KeyboardShortcut("c", modifiers: [.shift, .command])
+    static let searchRecents = KeyboardShortcut("f")
+}
+
+extension KeyboardShortcut {
+    var menuKey: String { String(key.character) }
+
+    var menuModifiers: NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if modifiers.contains(.control) { flags.insert(.control) }
+        if modifiers.contains(.option) { flags.insert(.option) }
+        if modifiers.contains(.shift) { flags.insert(.shift) }
+        if modifiers.contains(.command) { flags.insert(.command) }
+        return flags
+    }
+
+    var menuHint: String {
+        let tokens = ShortcutKeyFormatter.modifiers(for: menuModifiers) + [menuKey]
+        return ShortcutKeyFormatter.displayName(for: tokens.joined(separator: "+"))
+            .replacingOccurrences(of: " ", with: "")
+    }
+}
 
 @MainActor
 final class MainMenu: NSObject, NSMenuItemValidation {
@@ -21,8 +49,10 @@ final class MainMenu: NSObject, NSMenuItemValidation {
             return menu
         }
 
-        func section(_ section: MainWindowSection, in menu: NSMenu, title: String? = nil, key: String = "") {
+        func section(_ section: MainWindowSection, in menu: NSMenu, title: String? = nil, key: String = "",
+                     modifiers: NSEvent.ModifierFlags = .command) {
             let item = menu.addItem(withTitle: title ?? t(section.title), action: #selector(navigate), keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
             item.representedObject = section
             item.target = self
         }
@@ -30,9 +60,11 @@ final class MainMenu: NSObject, NSMenuItemValidation {
         let app = menu("Handy", in: bar)
         section(.about, in: app, title: t("About Handy"))
         app.addItem(.separator())
-        section(.general, in: app, title: t("Settings") + "…", key: ",")
+        section(.general, in: app, title: t("Settings") + "…", key: MenuShortcuts.settings.menuKey,
+                modifiers: MenuShortcuts.settings.menuModifiers)
         app.addItem(.separator())
-        app.addItem(withTitle: t("Quit Handy"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: t("Quit Handy"), action: #selector(NSApplication.terminate(_:)),
+                    keyEquivalent: MenuShortcuts.quit.menuKey).keyEquivalentModifierMask = MenuShortcuts.quit.menuModifiers
 
         let file = menu("File", in: bar)
         let open = file.addItem(withTitle: t("Import…"), action: #selector(historyAction), keyEquivalent: "o")
@@ -62,8 +94,9 @@ final class MainMenu: NSObject, NSMenuItemValidation {
         sidebar.target = self
         view.addItem(.separator())
         let sections = SidebarGroup.allCases.flatMap { $0.sections(debugMode: false) }.filter { $0 != .about }
-        for (index, page) in sections.enumerated() {
-            section(page, in: view, key: String(index + 1))
+        for page in sections {
+            section(page, in: view, key: page.viewMenuKey,
+                    modifiers: page == .voiceMode ? MenuShortcuts.voiceStudio.menuModifiers : .command)
         }
         view.addItem(.separator())
         let debug = view.addItem(withTitle: t("Debug Mode"), action: #selector(toggleDebug), keyEquivalent: "d")
@@ -128,6 +161,24 @@ final class MainMenu: NSObject, NSMenuItemValidation {
     @objc private func showHelp() {
         if let url = URL(string: "https://github.com/dadg-tech/Handy#readme") {
             NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+// Menu order follows the sidebar, while existing keyboard shortcuts stay stable.
+extension MainWindowSection {
+    var viewMenuKey: String {
+        switch self {
+        case .voiceMode: MenuShortcuts.voiceStudio.menuKey
+        case .history: "2"
+        case .models: "3"
+        case .meetings: "4"
+        case .postProcessing: "5"
+        case .automation: "6"
+        case .general: "7"
+        case .advanced: "8"
+        case .appearance: "9"
+        case .debug, .about: ""
         }
     }
 }

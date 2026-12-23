@@ -190,41 +190,32 @@ struct HistoryView: View {
             .buttonStyle(RosePillButtonStyle(tone: .rose))
             .disabled(importing || ramOnly)
 
-            Button {
-                showLearningReview = true
-            } label: {
-                Label(t("Learned Corrections"), systemImage: "text.badge.checkmark")
-                    .labelStyle(.iconOnly)
-            }
-            .buttonStyle(RosePillButtonStyle())
-            .help(t("Review learned corrections and import vocabulary"))
-
-            Button {
-                showingWatchFolders.toggle()
-            } label: {
-                Label(t("Watched Folders"), systemImage: "folder.badge.gearshape")
-                    .labelStyle(.iconOnly)
-            }
-            .buttonStyle(RosePillButtonStyle())
-            .help(t("Watched Folders"))
-            .popover(isPresented: $showingWatchFolders) {
-                watchEditor.task { await loadWatchedFolders() }
-            }
-
             Menu {
-                ForEach(HistoryExportFormat.allCases) { format in
-                    Button(format.title) { Task { await export(nil, format: format) } }
+                Button(t("Learned Corrections"), systemImage: "text.badge.checkmark") {
+                    showLearningReview = true
                 }
+                Button(t("Watched Folders"), systemImage: "folder.badge.gearshape") {
+                    showingWatchFolders = true
+                }
+                Divider()
+                Menu(exportTitle, systemImage: "square.and.arrow.up") {
+                    ForEach(HistoryExportFormat.allCases) { format in
+                        Button(format.title) { Task { await export(nil, format: format) } }
+                    }
+                }
+                .disabled(exporting || (!hasEntries && !model.hasMoreFilteredHistory))
             } label: {
-                Label(exportTitle, systemImage: "square.and.arrow.up")
-                    .labelStyle(.iconOnly)
+                Label(t("Tools"), systemImage: "chevron.down")
+                    .labelStyle(.titleAndIcon)
             }
             .menuStyle(.button)
             .buttonStyle(RosePillButtonStyle())
             .menuIndicator(.hidden)
             .fixedSize()
-            .help(exportTitle)
-            .disabled(exporting || (!hasEntries && !model.hasMoreFilteredHistory))
+            .accessibilityLabel(t("History Tools"))
+            .popover(isPresented: $showingWatchFolders) {
+                watchEditor.task { await loadWatchedFolders() }
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -727,15 +718,6 @@ private struct HistoryRow: View {
             .accessibilityLabel(entry.saved ? t("Remove from saved") : t("Save transcription"))
             .accessibilityHint(entry.title)
 
-            Button {
-                withAnimation(motion.interaction) { showingTiming.toggle() }
-            } label: {
-                actionLabel("clock", title: t("Timed Transcript"))
-                    .foregroundStyle(showingTiming ? RoseGlass.deepRose : Color.primary)
-            }
-            .rosePlainButton()
-            .help(t("Timed Transcript"))
-
             Menu {
                 secondaryActions
             } label: {
@@ -752,6 +734,11 @@ private struct HistoryRow: View {
 
     @ViewBuilder
     private var secondaryActions: some View {
+        Button(t(showingTiming ? "Hide Timed Transcript" : "Timed Transcript"), systemImage: "clock") {
+            withAnimation(motion.interaction) { showingTiming.toggle() }
+        }
+        .disabled(activeJob != nil)
+
         Menu(t("Export"), systemImage: "square.and.arrow.up") {
             ForEach(HistoryExportFormat.allCases) { format in
                 Button(format.title) { export(format) }

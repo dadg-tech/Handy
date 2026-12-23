@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Handy · SwiftUI Preview</title>
+<style>
+:root { color-scheme:dark; font:13px -apple-system,BlinkMacSystemFont,sans-serif; color:#e4e7ec; background:#17191e;
+  --line:#343840; --muted:#a7adbb; --accent:#76d4fa; }
+* { box-sizing:border-box }
+body { margin:0 }
+header,footer,nav,summary,label { display:flex; align-items:center; gap:8px }
+header { padding:14px 14px 10px; font-weight:600 }
+header svg { color:var(--accent) }
+#state { margin-left:auto; font-size:12px; font-weight:450; color:var(--muted) }
+#state::before { content:''; display:inline-block; width:6px; height:6px; margin-right:6px; border-radius:50%; background:#eaba60 }
+#state[data-state=ready]::before { background:#6bd6a0 }
+#state[data-state=failed]::before { background:#fe8989 }
+nav, .fields { padding:0 14px 12px; flex-wrap:wrap; gap:6px }
+button,select { font:inherit; font-size:12px; color:inherit; background:#23272f; border:1px solid #3b404a;
+  border-radius:7px; padding:6px 8px; cursor:pointer; height:30px }
+button:hover,select:hover { background:#303640 }
+button:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+#section { min-width:110px; max-width:170px; flex:1 }
+details { border-top:1px solid var(--line) }
+summary { cursor:pointer; padding:10px 14px; font-size:12px; color:var(--muted); list-style:none }
+summary::before { content:'›'; font-size:16px; line-height:10px; transition:transform .15s }
+details[open] summary::before { transform:rotate(90deg) }
+#values { margin-left:auto; font-variant-numeric:tabular-nums }
+.fields { display:flex; align-items:center; gap:12px }
+label { font-size:12px; flex:1; white-space:nowrap }
+input { accent-color:var(--accent); min-width:64px; width:100% }
+main { overflow:auto; background:#101217; border-block:1px solid var(--line); padding:14px;
+  background-image:radial-gradient(#272a32 0.85px,transparent 0.85px); background-size:14px 14px }
+#screen { width:min(100%,var(--window-width,100%)); margin:auto; position:relative; border-radius:11px; overflow:hidden;
+  box-shadow:0 0 0 1px #ffffff24,0 6px 14px #0004; line-height:0 }
+#screen:empty { min-height:190px; box-shadow:none }
+#screen:empty::before { content:'Preparing SwiftUI…'; display:block; line-height:190px; text-align:center; color:var(--muted) }
+#screen img { width:100%; display:block }
+#screen button { position:absolute; padding:0; background:transparent; border:none; border-radius:6px }
+#screen button:hover { background:#78cafa22; box-shadow:inset 0 0 0 1px #78cafa66 }
+#screen button:focus-visible { outline-offset:-2px }
+footer { padding:10px 14px; color:var(--muted); font-size:12px; flex-wrap:wrap }
+#zoom { margin-left:auto }
+#error { color:#ffaf9e; padding:8px 14px; margin:0; line-height:1.4 }
+</style>
+</head>
+<body>
+<header>
+  <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M2 9v2M6 5v10M10 2v16M14 6v8M18 8v4"/></svg>
+  Handy <span style="font-weight:400;color:var(--muted)">SwiftUI Preview</span>
+  <span role="status" id="state">Building</span>
+</header>
+<nav aria-label="Preview controls">
+  <select id="section" aria-label="Screen"><option value="general">General</option></select>
+  <select id="theme" aria-label="Theme"><option value="dark">Dark</option><option value="light">Light</option></select>
+  <select id="language" aria-label="App language"><option value="en">EN</option><option value="ru">RU</option></select>
+  <select id="hud" aria-label="Recording HUD"><option value="idle">Default HUD</option><option value="recording">Recording</option><option value="transcribing">Transcribing</option><option value="notice">Error</option></select>
+</nav>
+<details>
+  <summary>Sidebar layout <span id="values"></span></summary>
+  <div class="fields">
+    <label>Width <input id="sidebarWidth" type="range" min="156" max="264" step="1"></label>
+    <label>Row height <input id="rowHeight" type="range" min="24" max="42"></label>
+    <button id="reset">Reset</button>
+  </div>
+</details>
+<p id="error" role="alert" hidden></p>
+<main><div id="screen" aria-label="Handy window"></div></main>
+<footer>
+  <span id="size"></span> · Sample data
+  <select id="zoom" aria-label="Zoom"><option value="fit">Fit</option><option value="1">100%</option><option value="1.5">150%</option></select>
+  <select id="height" aria-label="Window height"><option value="normal">Window</option><option value="tall">Tall window</option></select>
+</footer>
+<script>
+const el = id => document.getElementById(id)
+const screenView = el('screen')
+const options = {section:'general', language:'en', theme:'dark', hud:'idle', collapsed:false, tall:false}
+let revision = 0, rendering = false, dirty = false
+function state(text, kind) {
+  el('state').textContent = text
+  el('state').dataset.state = kind
+}
+function error(message) {
+  el('error').hidden = !message
+  el('error').textContent = message
+}
+function values() {
+  el('values').textContent = el('sidebarWidth').value + ' pt wide · ' + el('rowHeight').value + ' pt rows'
+}
+function zoom() {
+  const scale = el('zoom').value
+  screenView.style.width = scale === 'fit' ? '' : (parseFloat(screenView.style.getPropertyValue('--window-width')) * Number(scale)) + 'px'
+}
+function show(frame, image) {
+  const {width, height, sections, targets} = frame
+  screenView.style.setProperty('--window-width', width + 'px')
+  zoom()
+  el('section').replaceChildren(...sections.map(s => new Option(s.title, s.id)))
+  el('section').value = options.section
+  el('size').textContent = width + ' × ' + height
+  for (const key of ['sidebarWidth', 'rowHeight']) el(key).value = frame[key]
+  values()
+  image.alt = 'Handy — ' + el('section').selectedOptions[0].text
+  screenView.replaceChildren(image)
+  for (const [key, [x,y,w,h]] of Object.entries(targets)) {
+    const button = document.createElement('button')
+    const collapse = key === 'collapse'
+    button.title = collapse ? (options.collapsed ? 'Show sidebar' : 'Hide sidebar') : sections.find(s => s.id === key).title
+    button.setAttribute('aria-label', button.title)
+    Object.assign(button.style,{left:x/width*100+'%',top:y/height*100+'%',width:w/width*100+'%',height:h/height*100+'%'})
+    button.onclick = () => {
+      if (collapse) options.collapsed = !options.collapsed
+      else options.section = key
+      render()
+    }
+    screenView.append(button)
+  }
+}
+async function render() {
+  if (!revision || rendering) { dirty = true; return }
+  rendering = true
+  dirty = false
+  state('Rendering', 'busy')
+  try {
+    const response = await fetch('/frame', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(options)})
+    if (!response.ok) throw Error()
+    const frame = await response.json()
+    const image = new Image()
+    image.src = 'data:image/png;base64,' + frame.png
+    await image.decode()
+    if (!dirty) {
+      show(frame, image)
+      state('Live', 'ready')
+      error('')
+    }
+  } catch {
+    state('Render failed', 'failed')
+    error('Unable to render this screen. Check the preview log or choose another screen.')
+  } finally {
+    rendering = false
+    if (dirty) render()
+  }
+}
+async function poll() {
+  try {
+    const response = await fetch('/status')
+    const status = await response.json()
+    if (status.state === 'failed') {
+      state('Build failed', 'failed')
+      error('Swift build failed. The last working preview stays here until the next successful build.')
+    } else if (status.state === 'building') {
+      state('Building', 'busy')
+    } else if (status.revision !== revision) {
+      revision = status.revision
+      render()
+    }
+  } catch {
+    state('Disconnected', 'failed')
+    revision = 0
+  } finally {
+    setTimeout(poll, 750)
+  }
+}
+for (const key of ['section','theme','language','hud']) {
+  el(key).onchange = () => { options[key] = el(key).value; render() }
+}
+for (const key of ['sidebarWidth', 'rowHeight']) {
+  el(key).oninput = values
+  el(key).onchange = () => { options[key] = Number(el(key).value); options.collapsed = false; render() }
+}
+el('reset').onclick = () => { delete options.sidebarWidth; delete options.rowHeight; options.collapsed = false; render() }
+el('height').onchange = () => { options.tall = el('height').value === 'tall'; render() }
+el('zoom').onchange = zoom
+poll()
+</script>
+</body>
+</html>

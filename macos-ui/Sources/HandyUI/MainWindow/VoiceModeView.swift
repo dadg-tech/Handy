@@ -17,13 +17,13 @@ enum VoiceModePane: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .canvas: return "Voice Canvas"
-        case .settings: return "Voice Settings"
+        case .canvas: return "Canvas"
+        case .settings: return "Settings"
         }
     }
 }
 
-/// Local state for the native Voice Mode canvas. Kept off SwiftUI `@State`
+/// Local state for the Voice Studio canvas. Kept off SwiftUI `@State`
 /// macros so Command Line Tools builds keep working.
 @MainActor
 @Observable
@@ -333,8 +333,8 @@ struct VoiceStudioToolbar: View {
             VoiceSessionBrowser(model: model, client: client)
             RosePillChip(text: t.mode(model.hermesMode), color: .secondary)
                 .layoutPriority(-1)
-            RoseSegmentedPill(title: t("Voice Mode"), selection: $model.pane,
-                              options: VoiceModePane.allCases) { t($0 == .canvas ? "Canvas" : "Voice Settings Tab") }
+            RoseSegmentedPill(title: t(MainWindowSection.voiceMode.title), selection: $model.pane,
+                              options: VoiceModePane.allCases) { t($0.title) }
         }
     }
 
@@ -362,7 +362,7 @@ struct VoiceStudioToolbar: View {
 
 }
 
-/// Native SwiftUI Voice Mode: 2-pane Voice Canvas plus grouped Voice Settings.
+/// Voice Studio with a canvas and a settings pane.
 struct VoiceModeView: View {
     @Environment(\.strings) private var t
     let client: ControlApiClient
@@ -525,7 +525,7 @@ struct VoiceModeView: View {
 
     private func conversationHeader(showToggle: Bool) -> some View {
         HStack(alignment: .center, spacing: 9) {
-            StudioMeter(hud: hud, state: model.uiState)
+            VoiceOrb(phase: model.uiState.orbPhase, hud: hud)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text(model.appearance.strings(model.uiState.displayStatus))
@@ -579,6 +579,9 @@ struct VoiceModeView: View {
                 }
             }
             .controlSize(.small)
+            .buttonStyle(RosePillButtonStyle(glass: true))
+            .handyGlassGroup(spacing: 12, opaque: palette.opaque)
+            .animation(motion.snappy, value: model.uiState.active)
             .fixedSize(horizontal: true, vertical: false)
         }
         .padding(12)
@@ -866,108 +869,6 @@ private struct InsightResizeCursor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> CursorView { CursorView() }
     func updateNSView(_ view: CursorView, context: Context) {}
-}
-
-private struct StudioMeter: View {
-    let hud: HudState
-    let state: VoiceUiState
-    @Environment(\.roseSuspended) private var suspended
-
-    var body: some View {
-        VoiceOrbView(level: suspended || !state.active ? 0 : hud.micRMS,
-                     status: state.displayStatus)
-    }
-}
-
-/// Audio-reactive Liquid Glass orb. Animation is gated on Reduce Motion and silence.
-private struct VoiceOrbView: View {
-    let level: Float
-    let status: String
-    @Environment(\.strings) private var t
-    @Environment(\.roseMotion) private var motion
-    @Environment(\.accessibilityReduceTransparency) private var opaque
-
-    var body: some View {
-        Group {
-            if motion.enabled && !isSilent {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-                    orb(phase: timeline.date.timeIntervalSinceReferenceDate * 2)
-                }
-            } else {
-                orb(phase: 0)
-            }
-        }
-        .frame(width: 46, height: 46)
-        .accessibilityLabel(t(status))
-    }
-
-    private var isSilent: Bool {
-        switch status {
-        case "Speaking", "Thinking": false
-        case "Listening": level < 0.02
-        default: true
-        }
-    }
-
-    private var colors: [Color] {
-        let values: [UInt32] = switch status {
-        case "Listening": [0xFFE3F1, 0xF28CBB, 0x7B66E8, 0x342B6B]
-        case "Speaking": [0xE0F8FF, 0x69C9FF, 0x3A75E8, 0x1D2F6B]
-        case "Thinking": [0xFFF3C4, 0xFBBF24, 0xD97706, 0xD97706]
-        default: [0xDDD6EE, 0x8B82A6, 0x3A354A, 0x3A354A]
-        }
-        return values.map(RosePalette.color)
-    }
-
-    private func orb(phase: Double) -> some View {
-        let gradient = colors
-        let halo = gradient[1]
-        let energy = (motion.enabled && status == "Listening") ? Double(min(1, max(0, level * 2.5))) : 0
-        let breath = motion.enabled ? (1 - cos(phase)) / 2 : 0
-        return ZStack {
-            if !opaque {
-                Circle()
-                    .fill(halo.opacity(0.18))
-                    .frame(width: 42, height: 42)
-                    .shadow(color: halo.opacity(0.40), radius: 6)
-                    .scaleEffect(1 + breath * 0.10 + energy * 0.12)
-            }
-            ZStack {
-                Circle()
-                    .fill(.radialGradient(stops: [
-                        .init(color: gradient[0], location: 0),
-                        .init(color: gradient[1], location: 0.38),
-                        .init(color: gradient[2], location: 0.78),
-                        .init(color: gradient[3], location: 1),
-                    ], center: UnitPoint(x: 0.32, y: 0.30), startRadius: 0, endRadius: 30))
-                if !opaque {
-                    lobe(gradient[0], phase: phase, radius: 0.30)
-                    lobe(gradient[2], phase: -phase * 0.68 + .pi, radius: 0.62)
-                }
-                Circle()
-                    .strokeBorder(.linearGradient(colors: [.white.opacity(0.72), .clear, halo.opacity(0.35)],
-                                                  startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-                Ellipse()
-                    .fill(.linearGradient(colors: [.white.opacity(0.88), .clear],
-                                          startPoint: .top, endPoint: .bottom))
-                    .frame(width: 14, height: 5)
-                    .rotationEffect(.degrees(-28))
-                    .offset(x: -5, y: -8)
-            }
-            .frame(width: 34, height: 34)
-            .clipShape(Circle())
-            .scaleEffect(1 + breath * 0.045 + energy * 0.05)
-        }
-        .animation(motion.gentle, value: status)
-    }
-
-    private func lobe(_ color: Color, phase: Double, radius: Double) -> some View {
-        Circle().fill(.radialGradient(
-            colors: [color.opacity(0.30), .clear],
-            center: UnitPoint(x: 0.5 + cos(phase) * 0.28, y: 0.5 + sin(phase) * 0.28),
-            startRadius: 0, endRadius: 30 * radius
-        ))
-    }
 }
 
 private struct WrappingRow: Layout {

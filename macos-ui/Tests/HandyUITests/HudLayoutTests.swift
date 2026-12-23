@@ -6,6 +6,66 @@ import Testing
 @Suite("Notice titles, HUD sizing, overlay placement, voice silence")
 @MainActor
 struct HudLayoutTests {
+    @Test func retractionStaysCenteredAtTheTopOfTheScreen() {
+        let panel = NSRect(x: -400, y: 820, width: 418, height: 180)
+        let tucked = NotchLayout.tuckedFrame(for: panel, inset: 32, housingWidth: 196)
+        #expect(tucked.midX == panel.midX)
+        #expect(tucked.maxY == panel.maxY)
+        #expect(tucked.width == 196 + 2 * NotchSilhouette.ear)
+        #expect(tucked.height == 32)
+    }
+
+    @Test func notchCornersAreConcaveAndLeaveSpaceForContent() {
+        let rect = CGRect(x: 0, y: 0, width: 240, height: 72)
+        let outline = NotchSilhouette().path(in: rect)
+        #expect(outline.contains(CGPoint(x: 6, y: 1)))
+        #expect(!outline.contains(CGPoint(x: 6, y: 12)))
+        #expect(!outline.contains(CGPoint(x: 234, y: 12)))
+        #expect(outline.contains(CGPoint(x: 120, y: 71)))
+        #expect(!outline.contains(CGPoint(x: 10, y: 71)))
+    }
+
+    @Test func transcriptOnlyRevealsChangedWordsAndKeepsExactSpacing() {
+        let text = "  Отправь  макеты\nзавтра 👋"
+        let update = TranscriptReveal(previous: "Отправь файлы завтра 👋", current: text)
+        #expect(update.words == ["макеты\n"])
+        #expect(update.prefix + update.words.joined() + update.suffix == text)
+        #expect(TranscriptReveal(previous: text, current: text).words.isEmpty)
+        #expect(TranscriptReveal(previous: text, current: "").words.isEmpty)
+        #expect(TranscriptReveal(previous: "A B C", current: "A C").words.isEmpty)
+        let batch = TranscriptReveal(previous: "", current: "one two three four five six seven eight")
+        #expect(batch.words.count == 6)
+        #expect(batch.prefix == "one two ")
+        #expect(batch.duration <= 0.22)
+    }
+
+    @Test func waveformAttacksImmediatelyAndReleasesMonotonically() {
+        let hud = HudState()
+        hud.snapshot.phase = "recording"
+        hud.apply(micLevel: MicLevel(rms: 0.5, peak: 0.95))
+        hud.tickWaveform(now: 1)
+        let loud = hud.waveformBars
+        #expect(loud.max() ?? 0 > 0.7)
+        hud.apply(micLevel: MicLevel(rms: 0, peak: 0))
+        hud.tickWaveform(now: 1.016)
+        #expect(hud.waveformBars[4] > 0 && hud.waveformBars[4] < loud[4])
+        for frame in 2...40 {
+            let previous = hud.waveformBars
+            hud.tickWaveform(now: 1 + Double(frame) / 60)
+            #expect(zip(previous, hud.waveformBars).allSatisfy { $0 >= $1 && $1 >= 0 })
+        }
+        #expect(hud.waveformInterval == nil)
+        #expect(hud.waveformBars.allSatisfy { $0 == 0 })
+    }
+
+    @Test func orbUsesSlowIdleDriftAndStopsWhenInactive() {
+        #expect(VoiceOrbPhase.listening.frameInterval(level: 0) == 1.0 / 15)
+        #expect(VoiceOrbPhase.listening.frameInterval(level: 0.2) == 1.0 / 60)
+        #expect(VoiceOrbPhase.speaking.frameInterval(level: 0) == 1.0 / 60)
+        #expect(VoiceOrbPhase.off.frameInterval(level: 1) == nil)
+        #expect(VoiceOrbPhase.paused.frameInterval(level: 1) == nil)
+    }
+
     @Test func waveformAdaptsToRoomToneAndStopsWhenSettledOrHidden() {
         let hud = HudState()
         var snap = UiSnapshot.idle()
@@ -96,7 +156,13 @@ struct HudLayoutTests {
             event: .phase(phase: "completed", profile: nil, lang: nil, overlayState: "hidden")
         ))
         #expect(hud.hudContent == .completed)
-        try await Task.sleep(for: .milliseconds(750))
+        #expect(hud.completionLabel == "Done")
+        let englishWidth = NotchLayout.hudSize(for: hud).width
+        #expect(englishWidth > 64)
+        hud.appearance.appLanguage = .ru
+        #expect(hud.completionLabel == "Готово")
+        #expect(NotchLayout.hudSize(for: hud).width > englishWidth)
+        try await Task.sleep(for: .milliseconds(1150))
         #expect(hud.hudContent == .hidden)
     }
 
@@ -232,7 +298,32 @@ struct HudLayoutTests {
         #expect(state.overlayPosition == .top)
     }
 
-    @Test func silentVoiceModeDoesNotAnimateWaveformOrOrb() {
+    @Test func studioAndHudUseTheSameVoicePhases() {
+        let hud = HudState()
+        var studio = VoiceUiState.idle()
+        for phase in [VoiceOrbPhase.off, .listening, .thinking, .speaking, .paused] {
+            studio.active = phase != .off
+            studio.conversationState = phase.rawValue
+            hud.snapshot.voiceActive = studio.active
+            hud.snapshot.voiceStatus = studio.conversationState
+            #expect(studio.orbPhase == phase)
+            #expect(hud.voiceOrbPhase == phase)
+            if studio.active { #expect(hud.voiceStatusLabel == studio.displayStatus) }
+            #expect(hud.voiceSymbolAnimating == (phase == .thinking || phase == .speaking))
+        }
+        studio.ttsSpeaking = true
+        hud.snapshot.ttsSpeaking = true
+        #expect(studio.orbPhase == .paused)
+        #expect(hud.voiceOrbPhase == .paused)
+        studio.conversationState = "listening"
+        hud.snapshot.voiceStatus = "listening"
+        #expect(studio.orbPhase == .speaking)
+        #expect(hud.voiceOrbPhase == .speaking)
+        hud.motionEnabled = false
+        #expect(!hud.voiceSymbolAnimating)
+    }
+
+    @Test func silentVoiceModeDoesNotAnimateWaveformOrMenuSymbol() {
         let state = HudState()
         var snap = UiSnapshot.idle(instanceId: "one")
         snap.revision = 1
@@ -247,23 +338,23 @@ struct HudLayoutTests {
         #expect(state.shouldShowHud)
         #expect(state.hudContent == .voice)
         #expect(!state.waveformAnimating)
-        #expect(!state.voiceOrbAnimating)
+        #expect(!state.voiceSymbolAnimating)
 
         state.apply(micLevel: MicLevel(rms: 0.04, peak: 0.1, seq: 2))
-        #expect(state.voiceOrbAnimating)
+        #expect(state.voiceSymbolAnimating)
         #expect(!state.waveformAnimating)
 
         snap.voicePaused = true
         snap.revision = 2
         state.apply(snapshot: snap)
-        #expect(!state.voiceOrbAnimating)
+        #expect(!state.voiceSymbolAnimating)
 
         snap.voicePaused = false
         snap.voiceSpeaking = true
         snap.revision = 3
         state.apply(snapshot: snap)
         state.apply(micLevel: MicLevel(rms: 0, peak: 0, seq: 3))
-        #expect(state.voiceOrbAnimating)
+        #expect(state.voiceSymbolAnimating)
     }
 
     @Test func localNoticeDismissHidesThePillUntilANewNoticeArrives() {
@@ -436,6 +527,6 @@ struct HudLayoutTests {
         #expect(state.micRMS == 0)
         #expect(state.micPeak == 0)
         #expect(state.waveformBars == bars)
-        #expect(!state.voiceOrbAnimating)
+        #expect(!state.voiceSymbolAnimating)
     }
 }

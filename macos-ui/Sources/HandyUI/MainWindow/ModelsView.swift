@@ -218,7 +218,21 @@ private struct ModelRow: View {
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
                     primaryAction
-                    if canDelete { deleteAction }
+                    if canDelete {
+                        Menu {
+                            deleteAction
+                        } label: {
+                            Label(t("Model Actions"), systemImage: "ellipsis")
+                                .labelStyle(.iconOnly)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.button)
+                        .menuIndicator(.hidden)
+                        .rosePlainButton()
+                        .help(t("Model Actions"))
+                        .accessibilityHint(entry.name)
+                    }
                 }
                 .fixedSize()
             }
@@ -301,14 +315,27 @@ private struct ModelRow: View {
         }
     }
 
+    @ViewBuilder
     private var metrics: some View {
-        HStack(spacing: 10) {
-            if entry.accuracyScore > 0 {
-                MetricBar(title: t("Accuracy"), value: entry.accuracyScore)
+        if entry.accuracyScore > 0 || entry.speedScore > 0 {
+            HStack(spacing: 10) {
+                rating(t("Accuracy"), score: entry.accuracyScore)
+                rating(t("Speed"), score: entry.speedScore)
             }
-            if entry.speedScore > 0 {
-                MetricBar(title: t("Speed"), value: entry.speedScore, color: RoseGlass.cyan)
+            .font(.system(size: 11))
+            .help(t("Estimated catalog ratings out of 10. Higher is better."))
+        }
+    }
+
+    @ViewBuilder
+    private func rating(_ title: String, score: Float) -> some View {
+        if let value = ModelInfo.catalogRating(score) {
+            HStack(spacing: 4) {
+                Text(title).foregroundStyle(.secondary)
+                Text(value.formatted(.number.precision(.fractionLength(0...1)).locale(t.locale)) + "/10")
+                    .monospacedDigit()
             }
+            .accessibilityElement(children: .combine)
         }
     }
 
@@ -360,7 +387,6 @@ private struct ModelRow: View {
             deletionTarget = entry
         }
         .controlSize(.small)
-        .buttonStyle(RosePillButtonStyle(tone: .destructive))
         .help("\(t("Delete")): \(entry.name)")
         .accessibilityHint(entry.name)
     }
@@ -397,5 +423,13 @@ private struct ModelRow: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule().fill(Color.primary.opacity(0.07)))
+    }
+}
+
+// Catalog values are relative scores, not measured recognition percentages.
+extension ModelInfo {
+    static func catalogRating(_ score: Float) -> Float? {
+        guard score.isFinite, score > 0 else { return nil }
+        return min(10, score > 1 ? score / 10 : score * 10)
     }
 }

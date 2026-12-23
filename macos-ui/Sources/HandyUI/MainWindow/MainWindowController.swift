@@ -5,7 +5,7 @@ import SwiftUI
 /// Keep a Dock icon when there is no menu bar item to reopen the window.
 @MainActor
 final class MainWindowController: NSObject, NSWindowDelegate {
-    static let initialSize = NSSize(width: 920, height: 640)
+    static let initialSize = NSSize(width: 960, height: 700)
     static let minimumSize = NSSize(width: 820, height: 520)
 
     let model: MainWindowModel
@@ -42,6 +42,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         NSApp.setActivationPolicy(.regular)
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
+        // Avoid focusing the sidebar toggle on launch. Preserve focus on reopen.
+        if !isOpen { window?.makeFirstResponder(nil) }
         model.windowVisible = true
         NSApp.activate()
         isOpen = true
