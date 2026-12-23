@@ -193,9 +193,6 @@ fn is_address_bar_field(
     if !matches!(role, "AXTextField" | "AXComboBox") {
         return false;
     }
-    if role == "AXComboBox" || subrole == Some("AXSearchField") {
-        return true;
-    }
     [identifier, description, title]
         .into_iter()
         .flatten()
@@ -997,6 +994,20 @@ mod address_bar_tests {
         ));
         assert!(!is_address_bar_field(
             "AXTextField",
+            Some("AXSearchField"),
+            None,
+            None,
+            None,
+        ));
+        assert!(!is_address_bar_field(
+            "AXComboBox",
+            None,
+            Some("search_filter"),
+            None,
+            None,
+        ));
+        assert!(!is_address_bar_field(
+            "AXTextField",
             Some("AXSecureTextField"),
             Some("address_bar"),
             Some("Address"),
@@ -1017,7 +1028,7 @@ mod address_bar_tests {
             "AXTextField",
             Some("AXSearchField"),
             None,
-            None,
+            Some("Address and search bar"),
             None,
         ));
         assert!(is_address_bar_field(

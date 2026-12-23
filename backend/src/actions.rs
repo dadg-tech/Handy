@@ -1464,30 +1464,41 @@ impl ShortcutAction for TranscribeAction {
             && !settings.privacy_mode_ram_only
             && (settings.include_screen_context || settings.include_clipboard_context)
         {
-            let current = crate::app_context::active_app_context_fast();
-            let same_target = app_context.pid.is_some()
-                && current.pid == app_context.pid
-                && current.bundle_id == app_context.bundle_id;
-            if capture_context_allowed(
-                &settings,
-                same_target,
-                crate::secure_input::is_enabled_now(),
-                crate::macos_ax::is_focused_element_secure(),
-            ) {
-                if settings.include_screen_context {
-                    if let Some(pid) = app_context.pid {
+            if let Some(pid) = app_context.pid {
+                let current = crate::app_context::active_app_context_fast();
+                let same_target =
+                    current.pid == Some(pid) && current.bundle_id == app_context.bundle_id;
+                let secure_or_mismatched = !crate::macos_ax::focused_element_allows_context(pid);
+                if capture_context_allowed(
+                    &settings,
+                    same_target,
+                    crate::secure_input::is_enabled_now(),
+                    secure_or_mismatched,
+                ) {
+                    if settings.include_screen_context {
                         app_context.visible_text = crate::macos_ax::read_focused_text_snippet(
                             pid,
                             500,
                             settings.redact_secrets_before_llm,
                         );
                     }
-                }
-                if settings.include_clipboard_context {
-                    app_context.clipboard = crate::clipboard::read_clipboard_text(
-                        400,
-                        settings.redact_secrets_before_llm,
-                    );
+                    if settings.include_clipboard_context {
+                        let still_same_target = {
+                            let now_app = crate::app_context::active_app_context_fast();
+                            now_app.pid == Some(pid) && now_app.bundle_id == app_context.bundle_id
+                        };
+                        if capture_context_allowed(
+                            &settings,
+                            still_same_target,
+                            crate::secure_input::is_enabled_now(),
+                            !crate::macos_ax::focused_element_allows_context(pid),
+                        ) {
+                            app_context.clipboard = crate::clipboard::read_clipboard_text(
+                                400,
+                                settings.redact_secrets_before_llm,
+                            );
+                        }
+                    }
                 }
             }
             append_context_vocabulary(
@@ -2573,7 +2584,7 @@ fn paste_dictation(
             && settings.passive_correction_learning_enabled
             && !settings.privacy_mode_ram_only
             && !crate::secure_input::is_enabled_now())
-        .then(crate::macos_ax::focused_element_identity)
+        .then(crate::macos_ax::focused_element_handle)
         .flatten();
         let outcome =
             utils::paste_with_settings_locked(text, app.clone(), settings, guard, selected_text);

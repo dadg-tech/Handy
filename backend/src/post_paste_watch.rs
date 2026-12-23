@@ -5,7 +5,7 @@
 //! noun or jargon term, it publishes a [`CorrectionSuggestion`] for the HUD.
 
 use crate::events::CorrectionSuggestion;
-use crate::macos_ax::{FocusedElementIdentity, PastedSpanHandle};
+use crate::macos_ax::{FocusedElementHandle, PastedSpanHandle};
 use crate::runtime::Backend;
 use crate::settings::{get_settings, AppSettings};
 use std::path::{Path, PathBuf};
@@ -58,7 +58,7 @@ pub(crate) fn start(
     app: Backend,
     pasted_text: String,
     project: Option<String>,
-    target: FocusedElementIdentity,
+    target: FocusedElementHandle,
 ) {
     if pasted_text.is_empty() {
         return;
@@ -90,7 +90,7 @@ async fn run_watch(
     generation: u64,
     pasted_text: String,
     project: Option<String>,
-    target: FocusedElementIdentity,
+    target: FocusedElementHandle,
 ) {
     if !watcher.is_current(generation) {
         return;
@@ -99,7 +99,7 @@ async fn run_watch(
     let capture_deadline = Instant::now() + CAPTURE_RETRY_WINDOW;
 
     let handle = loop {
-        if !publish_allowed(&app, &watcher, generation) {
+        if Instant::now() >= capture_deadline || !publish_allowed(&app, &watcher, generation) {
             return;
         }
         let text = pasted_text.clone();
@@ -218,6 +218,9 @@ fn evaluate_and_publish(
     };
     let settings = get_settings(app);
     if is_already_known(&settings, &correction.mistaken, &correction.corrected) {
+        return false;
+    }
+    if !publish_allowed(app, watcher, generation) {
         return false;
     }
     crate::events::publish_correction_suggestion(
@@ -542,6 +545,17 @@ fn is_code_like(term: &str) -> bool {
     has_underscore || all_caps || has_internal_upper
 }
 
+fn is_proper_or_technical_term(term: &str) -> bool {
+    if is_code_like(term) {
+        return true;
+    }
+    let has_upper = term.chars().any(char::is_uppercase);
+    let has_digit_or_symbol = term
+        .chars()
+        .any(|ch| ch.is_numeric() || matches!(ch, '-' | '_' | '.' | '/'));
+    has_upper || has_digit_or_symbol
+}
+
 fn is_strong_correction(
     mistaken: &str,
     corrected: &str,
@@ -566,10 +580,17 @@ fn is_strong_correction(
     if original_tokens != edited_tokens {
         return true;
     }
-    if is_code_like(corrected) || is_code_like(mistaken) {
+    if is_proper_or_technical_term(corrected) || is_proper_or_technical_term(mistaken) {
         return true;
     }
-    mistaken.chars().count() >= 4 && corrected.chars().count() >= 4
+    // For plain lowercase 1->1 word edits, reject semantic rewrites (like
+    // `enable -> disable`) and allow only very tight single-character typos on
+    // longer terms (or 2-char typos on >= 8-char words).
+    let left_chars: Vec<char> = mistaken_lower.chars().collect();
+    let right_chars: Vec<char> = corrected_lower.chars().collect();
+    let dist = levenshtein(&left_chars, &right_chars);
+    let min_len = left_chars.len().min(right_chars.len());
+    (min_len >= 5 && dist <= 1) || (min_len >= 8 && dist <= 2)
 }
 
 fn trim_outer_punctuation(value: &str) -> String {
@@ -846,6 +867,11 @@ mod tests {
             detect_correction("use foo", "use bar"),
             None,
             "short non-trivial semantic swap rejected"
+        );
+        assert_eq!(
+            detect_correction("enable logging", "disable logging"),
+            None,
+            "ordinary lowercase semantic rewrite rejected"
         );
     }
 

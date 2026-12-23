@@ -48,9 +48,9 @@ fn utf16_byte_offset(value: &str, offset: usize) -> Option<usize> {
 
 #[cfg(target_os = "macos")]
 pub(crate) use platform::{
-    focused_element_identity, is_focused_element_secure, read_focused_text_snippet,
-    read_selected_text, replace_selected_text, replace_trailing_text_at_caret, CommandTarget,
-    PastedSpanHandle,
+    focused_element_allows_context, focused_element_handle, focused_element_identity,
+    read_focused_text_snippet, read_selected_text, replace_selected_text,
+    replace_trailing_text_at_caret, CommandTarget, FocusedElementHandle, PastedSpanHandle,
 };
 
 #[cfg(test)]
@@ -90,8 +90,17 @@ pub(crate) fn read_focused_text_snippet(_: i32, _: usize, _: bool) -> Option<Str
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn is_focused_element_secure() -> bool {
-    false
+pub(crate) fn focused_element_allows_context(_: i32) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+pub(crate) struct FocusedElementHandle;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn focused_element_handle() -> Option<FocusedElementHandle> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -99,7 +108,7 @@ pub(crate) struct PastedSpanHandle;
 
 #[cfg(not(target_os = "macos"))]
 impl PastedSpanHandle {
-    pub(crate) fn capture_after_paste(_: &str, _: &FocusedElementIdentity) -> Option<Self> {
+    pub(crate) fn capture_after_paste(_: &str, _: &FocusedElementHandle) -> Option<Self> {
         None
     }
 
@@ -317,8 +326,21 @@ mod platform {
         }
 
         fn is_secure_text_field(&self) -> bool {
-            self.subrole().ok().flatten().as_deref() == Some(SECURE_TEXT_FIELD)
-                || self.text("AXRole").as_deref() == Some(SECURE_TEXT_FIELD)
+            let subrole_secure_or_err = match self.subrole() {
+                Ok(role) => role.as_deref() == Some(SECURE_TEXT_FIELD),
+                Err(()) => true,
+            };
+            if subrole_secure_or_err {
+                return true;
+            }
+            match self.copy_checked("AXRole") {
+                Ok(Some(value)) => match value.read_string() {
+                    Some(role) => role == SECURE_TEXT_FIELD,
+                    None => true,
+                },
+                Ok(None) => false,
+                Err(()) => true,
+            }
         }
 
         fn allows_text_replacement(&self) -> bool {
@@ -554,6 +576,23 @@ mod platform {
         }
     }
 
+    /// Opaque reference to the exact focused AX element captured at paste
+    /// dispatch so two fields with identical role/identifier metadata cannot
+    /// be confused.
+    #[derive(Clone)]
+    pub(crate) struct FocusedElementHandle(Arc<Element>);
+
+    pub(crate) fn focused_element_handle() -> Option<FocusedElementHandle> {
+        if crate::secure_input::is_enabled_now() {
+            return None;
+        }
+        let element = Arc::new(Element::focused()?);
+        if !element.allows_text_replacement() || !element.is_focused() {
+            return None;
+        }
+        Some(FocusedElementHandle(element))
+    }
+
     /// The focused text element immediately after a paste, plus the UTF-16
     /// range of the pasted text inside its post-paste value. Kept alive to
     /// watch for a small user correction inside that range.
@@ -567,15 +606,15 @@ mod platform {
     impl PastedSpanHandle {
         pub(crate) fn capture_after_paste(
             pasted_text: &str,
-            expected: &FocusedElementIdentity,
+            expected: &FocusedElementHandle,
         ) -> Option<Self> {
             if pasted_text.is_empty() || crate::secure_input::is_enabled_now() {
                 return None;
             }
             let element = Arc::new(Element::focused()?);
-            if !element.allows_text_replacement()
-                || !super::identity_matches(expected, element.identity().as_ref())
-            {
+            // SAFETY: both references own live AX elements.
+            let same_element = unsafe { CFEqual(element.0.as_ptr(), expected.0 .0.as_ptr()) != 0 };
+            if !same_element || !element.allows_text_replacement() {
                 return None;
             }
             let value = element.text(VALUE)?;
@@ -628,8 +667,19 @@ mod platform {
         element.text(SELECTED_TEXT)
     }
 
-    pub(crate) fn is_focused_element_secure() -> bool {
-        Element::focused().is_some_and(|element| element.is_secure_text_field())
+    /// Verifies that the current focused AX element (if any) belongs to
+    /// `expected_pid` and is not a secure text field (failing closed on AX
+    /// errors).
+    pub(crate) fn focused_element_allows_context(expected_pid: i32) -> bool {
+        if crate::secure_input::is_enabled_now() {
+            return false;
+        }
+        match Element::focused() {
+            Some(element) => {
+                element.pid() == Some(expected_pid) && element.allows_text_replacement()
+            }
+            None => true,
+        }
     }
 
     pub(crate) fn read_focused_text_snippet(
@@ -644,22 +694,28 @@ mod platform {
         if element.pid() != Some(expected_pid) || !element.allows_text_replacement() {
             return None;
         }
-        if let Some(selected) = element
-            .text(SELECTED_TEXT)
-            .filter(|text| !text.trim().is_empty())
-        {
+        // Prefer full AXValue so secret redaction sees surrounding labels
+        // (e.g. `Bearer <token>`) before clipping around the caret/selection.
+        if let Some(value) = element.text(VALUE) {
+            let caret = element
+                .range()
+                .and_then(|range| usize::try_from(range.location).ok());
             return crate::audio_toolkit::text::context_snippet(
-                &selected,
-                None,
+                &value,
+                caret,
                 max_chars,
                 redact_secrets,
             );
         }
-        let value = element.text(VALUE)?;
-        let caret = element
-            .range()
-            .and_then(|range| usize::try_from(range.location).ok());
-        crate::audio_toolkit::text::context_snippet(&value, caret, max_chars, redact_secrets)
+        if redact_secrets {
+            // An isolated selection without surrounding AXValue could omit a
+            // preceding secret label such as `Bearer `.
+            return None;
+        }
+        let selected = element
+            .text(SELECTED_TEXT)
+            .filter(|text| !text.trim().is_empty())?;
+        crate::audio_toolkit::text::context_snippet(&selected, None, max_chars, false)
     }
 
     pub(crate) fn replace_selected_text(
