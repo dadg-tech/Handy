@@ -74,6 +74,16 @@ struct MenuBarTests {
         #expect(window.settings?.bindings?[processed]?.currentBinding == "option+space")
     }
 
+    @Test func quietVoiceTogglePatchesAndOptimisticallyUpdatesSettings() {
+        let window = MainWindowModel()
+        let menu = MenuBarModel(window: window)
+        #expect(!menu.quietVoiceMode)
+        let patch = SettingsPatch(["quiet_voice_mode": .bool(true)])
+        window.settings = SettingsPayload()
+        window.settings = patch.applying(to: window.settings!)
+        #expect(menu.quietVoiceMode)
+    }
+
     @Test func recentSearchMatchesRawTextAndKeepsTheDisplayVersion() throws {
         let menu = MenuBarModel(window: MainWindowModel())
         menu.history = try HandyJSON.decoder.decode([HistoryEntry].self, from: Data("""

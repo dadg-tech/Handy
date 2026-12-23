@@ -126,7 +126,12 @@ struct HudLayoutTests {
         """.utf8))
         hud.apply(snapshot: snap)
         #expect(hud.modeBadgeLabels == ["RU→EN", "Post-Edit"])
+        snap.dictation?.quietVoice = true
+        hud.apply(snapshot: snap)
+        #expect(hud.modeBadgeLabels == ["RU→EN", "Post-Edit", "Quiet"])
+        snap.dictation?.quietVoice = false
         snap.phase = "locked"
+        hud.apply(snapshot: snap)
         hud.apply(snapshot: snap)
         #expect(hud.recordingStart == Date(timeIntervalSince1970: 12.5))
         #expect(RecordingElapsed.label(seconds: 67.9) == "1:07")

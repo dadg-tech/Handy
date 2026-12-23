@@ -74,6 +74,8 @@ pub struct DictationContext {
     pub editor: bool,
     pub local: bool,
     pub translate_to_english: bool,
+    #[serde(default)]
+    pub quiet_voice: bool,
     pub started_at_ms: u64,
 }
 
@@ -738,6 +740,7 @@ pub fn set_dictation_context(
             editor,
             local,
             translate_to_english: settings.translate_to_english,
+            quiet_voice: settings.quiet_voice_mode,
             started_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -871,6 +874,7 @@ mod tests {
                 editor: true,
                 local: true,
                 translate_to_english: true,
+                quiet_voice: false,
                 started_at_ms: 1234,
             });
             UiEvent::Snapshot(snapshot.clone())

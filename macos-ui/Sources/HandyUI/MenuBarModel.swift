@@ -47,7 +47,7 @@ final class MenuBarModel {
     private(set) var copiedLast = false
 
     enum Action: Equatable {
-        case copyLast, microphone, language, translation, processing, load(String), unload, dictate, voice
+        case copyLast, microphone, language, translation, quietVoice, processing, load(String), unload, dictate, voice
     }
     private(set) var pending: Action?
 
@@ -69,6 +69,7 @@ final class MenuBarModel {
         }
         return settings?.translateToEnglish ?? false
     }
+    var quietVoiceMode: Bool { settings?.quietVoiceMode ?? false }
     var postProcessEnabled: Bool { settings?.postProcessEnabled ?? status?.postProcessEnabled ?? false }
     var automaticProcessingEnabled: Bool {
         if let id = activeApp?.matchedProfileId,
@@ -209,6 +210,10 @@ final class MenuBarModel {
             fields = ["translate_to_english": .bool(enabled)]
         }
         return SettingsPatch(fields)
+    }
+
+    func setQuietVoiceMode(_ enabled: Bool, client: ControlApiClient) async {
+        await save(.quietVoice, patch: SettingsPatch(["quiet_voice_mode": .bool(enabled)]), client: client)
     }
 
     func setProcessingEnabled(_ enabled: Bool, client: ControlApiClient) async {

@@ -466,6 +466,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
     var voiceCommandsEnabled: Bool
 
     var muteWhileRecording: Bool
+    var quietVoiceMode: Bool
     var pauseMediaWhileRecording: Bool
     var audioDuckingEnabled: Bool
     var audioDuckingLevel: Double
@@ -516,6 +517,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         case controlApiEnabled = "control_api_enabled"
         case controlApiPort = "control_api_port"
         case muteWhileRecording = "mute_while_recording"
+        case quietVoiceMode = "quiet_voice_mode"
         case pauseMediaWhileRecording = "pause_media_while_recording"
         case audioDuckingEnabled = "audio_ducking_enabled"
         case audioDuckingLevel = "audio_ducking_level"
@@ -557,6 +559,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         controlApiEnabled = true
         controlApiPort = 18423
         muteWhileRecording = false
+        quietVoiceMode = false
         pauseMediaWhileRecording = false
         audioDuckingEnabled = false
         audioDuckingLevel = 0.2
@@ -599,6 +602,7 @@ struct ExtendedSettings: Codable, Equatable, Sendable {
         controlApiEnabled = try container.decodeIfPresent(Bool.self, forKey: .controlApiEnabled) ?? true
         controlApiPort = try container.decodeIfPresent(Int.self, forKey: .controlApiPort) ?? 18423
         muteWhileRecording = try container.decodeIfPresent(Bool.self, forKey: .muteWhileRecording) ?? false
+        quietVoiceMode = try container.decodeIfPresent(Bool.self, forKey: .quietVoiceMode) ?? false
         pauseMediaWhileRecording = try container.decodeIfPresent(Bool.self, forKey: .pauseMediaWhileRecording) ?? false
         audioDuckingEnabled = try container.decodeIfPresent(Bool.self, forKey: .audioDuckingEnabled) ?? false
         audioDuckingLevel = try container.decodeIfPresent(Double.self, forKey: .audioDuckingLevel) ?? 0.2

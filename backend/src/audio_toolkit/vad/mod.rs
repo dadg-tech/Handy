@@ -45,6 +45,10 @@ pub trait VoiceActivityDetector: Send + Sync {
     /// subsequent frames. Detectors without a smoothing tail can ignore this.
     fn set_hangover_frames(&mut self, _frames: usize) {}
 
+    /// Update the speech probability threshold without reloading the model.
+    /// Values outside `0.0..=1.0` are clamped by implementations.
+    fn set_threshold(&mut self, _threshold: f32) {}
+
     /// End-of-recording diagnostic snapshot, taken after the final frame.
     /// Purely observational — implementations must not change what they emit.
     /// Detectors without smoothing state return None.

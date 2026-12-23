@@ -159,6 +159,11 @@ struct GeneralSettingsView: View {
                 key: "mute_while_recording",
                 value: model.settings?.muteWhileRecording ?? false
             )
+            toggleRow(
+                t("Quiet Voice"),
+                key: "quiet_voice_mode",
+                value: model.settings?.quietVoiceMode ?? false
+            )
 
             RoseToggleRow(
                 title: t("Audio Feedback"),

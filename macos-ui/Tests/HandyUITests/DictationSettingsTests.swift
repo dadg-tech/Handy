@@ -8,6 +8,7 @@ struct DictationSettingsTests {
         #expect(!settings.audioDuckingEnabled)
         #expect(settings.audioDuckingLevel == 0.2)
         #expect(!settings.muteWhileRecording)
+        #expect(!settings.quietVoiceMode)
         #expect(!settings.pauseMediaWhileRecording)
         #expect(!settings.midRecordingPartialSend)
         #expect(settings.partialSendPauseMs == 1200)
@@ -17,6 +18,13 @@ struct DictationSettingsTests {
         #expect(!settings.includeRecentHistoryContext)
         #expect(!settings.sttHttpEnabled)
         #expect(!settings.hasSttHttpApiKey)
+    }
+
+    @Test func quietVoiceModeRoundTripsThroughSettings() throws {
+        let saved = try decode(#"{"quiet_voice_mode":true}"#)
+        #expect(saved.quietVoiceMode)
+        let encoded = try HandyJSON.decoder.decode(ExtendedSettings.self, from: JSONEncoder().encode(saved))
+        #expect(encoded.quietVoiceMode)
     }
 
     @Test func customFillerListsDistinguishResetFromEmpty() throws {

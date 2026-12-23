@@ -57,6 +57,20 @@ struct MenuBarControls: View {
                 : "Translate spoken audio into English when supported by the active model."))
             Rectangle().fill(palette.hairline).frame(height: 1)
             HStack(spacing: 6) {
+                Text(t("Quiet Voice"))
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                if menu.pending == .quietVoice { ProgressView().controlSize(.mini) }
+                Toggle(t("Quiet Voice"), isOn: Binding(get: { menu.quietVoiceMode }, set: { enabled in
+                    Task { await menu.setQuietVoiceMode(enabled, client: client) }
+                }))
+                .toggleStyle(RoseSwitchStyle(showsLabel: false))
+                .disabled(busy)
+            }
+            .frame(minHeight: 24)
+            .help(t("Use a lower voice-detection threshold and soft boost so soft speech is captured without clipping."))
+            Rectangle().fill(palette.hairline).frame(height: 1)
+            HStack(spacing: 6) {
                 Text(t("Post-Processing"))
                     .fixedSize(horizontal: true, vertical: false)
                 if menu.paused {

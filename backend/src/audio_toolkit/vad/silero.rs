@@ -77,6 +77,10 @@ impl VoiceActivityDetector for SileroVad {
         self.frame_samples
     }
 
+    fn set_threshold(&mut self, threshold: f32) {
+        self.threshold = threshold.clamp(0.0, 1.0);
+    }
+
     fn reset(&mut self) {
         // Clear the Silero LSTM state and frame context so a new session
         // doesn't inherit recurrent context from the previous recording.

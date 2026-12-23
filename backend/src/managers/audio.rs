@@ -20,6 +20,36 @@ use std::time::{Duration, Instant};
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SILERO_VAD_THRESHOLD: f32 = 0.3;
 const EARSHOT_VAD_THRESHOLD: f32 = 0.5;
+const SILERO_QUIET_VAD_THRESHOLD: f32 = 0.12;
+const EARSHOT_QUIET_VAD_THRESHOLD: f32 = 0.25;
+const QUIET_VOICE_HANGOVER_EXTRA_MS: u64 = 200;
+const QUIET_VOICE_INPUT_GAIN: f32 = 3.16;
+
+fn vad_threshold(backend: VadBackend, quiet_voice: bool) -> f32 {
+    match (backend, quiet_voice) {
+        (VadBackend::Silero, false) => SILERO_VAD_THRESHOLD,
+        (VadBackend::Silero, true) => SILERO_QUIET_VAD_THRESHOLD,
+        (VadBackend::Earshot, false) => EARSHOT_VAD_THRESHOLD,
+        (VadBackend::Earshot, true) => EARSHOT_QUIET_VAD_THRESHOLD,
+    }
+}
+
+fn quiet_voice_offline_hangover_ms(quiet_voice: bool) -> u64 {
+    VAD_OFFLINE_HANGOVER_MS
+        + if quiet_voice {
+            QUIET_VOICE_HANGOVER_EXTRA_MS
+        } else {
+            0
+        }
+}
+
+fn input_gain_for(quiet_voice: bool) -> f32 {
+    if quiet_voice {
+        QUIET_VOICE_INPUT_GAIN
+    } else {
+        1.0
+    }
+}
 
 fn set_mute_on_device(device: u32, mute: bool) -> bool {
     macos_output::set_device(device, mute)
@@ -1244,9 +1274,18 @@ impl AudioRecordingManager {
             let warm_stream = self.ensure_microphone_stream()?;
 
             let (ready_tx, receiver) = mpsc::channel();
+            let settings = get_settings(&self.app_handle);
+            let quiet_voice = settings.quiet_voice_mode;
+            let mut vad = self.lend_vad()?;
+            vad.set_threshold(vad_threshold(settings.vad_backend, quiet_voice));
+            vad.set_offline_hangover_frames(frames_for_duration_ms(
+                quiet_voice_offline_hangover_ms(quiet_voice),
+                vad.frame_samples(),
+            ));
             let sink = CaptureSink::new(
-                self.lend_vad()?,
+                vad,
                 vad_policy,
+                input_gain_for(quiet_voice),
                 Arc::clone(&self.on_levels),
                 Arc::clone(&self.on_audio),
                 ready_tx,
@@ -1661,5 +1700,17 @@ mod tests {
     fn microphone_config_takes_the_headset_only_in_airpods_mode() {
         assert!(!microphone_config(None, None, false, 480).take_headset);
         assert!(microphone_config(None, None, true, 480).take_headset);
+    }
+
+    #[test]
+    fn quiet_voice_uses_lower_thresholds_longer_hangover_and_boost() {
+        assert_eq!(vad_threshold(VadBackend::Silero, false), 0.3);
+        assert_eq!(vad_threshold(VadBackend::Silero, true), 0.12);
+        assert_eq!(vad_threshold(VadBackend::Earshot, false), 0.5);
+        assert_eq!(vad_threshold(VadBackend::Earshot, true), 0.25);
+        assert_eq!(quiet_voice_offline_hangover_ms(false), 450);
+        assert_eq!(quiet_voice_offline_hangover_ms(true), 650);
+        assert_eq!(input_gain_for(false), 1.0);
+        assert!((input_gain_for(true) - 3.16).abs() < 1e-6);
     }
 }

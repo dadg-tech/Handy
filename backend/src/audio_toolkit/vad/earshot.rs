@@ -73,6 +73,10 @@ impl VoiceActivityDetector for EarshotVad {
         EARSHOT_FRAME_SAMPLES
     }
 
+    fn set_threshold(&mut self, threshold: f32) {
+        self.threshold = threshold.clamp(0.0, 1.0);
+    }
+
     fn reset(&mut self) {
         self.engine.reset();
     }
@@ -119,6 +123,17 @@ mod tests {
             VadFrame::Speech(output) => assert_eq!(output, frame),
             VadFrame::Noise => panic!("zero threshold should retain the frame"),
         }
+    }
+
+    #[test]
+    fn threshold_can_be_updated_dynamically() {
+        let mut vad = EarshotVad::new(0.5).unwrap();
+        vad.set_threshold(0.25);
+        assert_eq!(vad.threshold, 0.25);
+        vad.set_threshold(2.0);
+        assert_eq!(vad.threshold, 1.0);
+        vad.set_threshold(-1.0);
+        assert_eq!(vad.threshold, 0.0);
     }
 
     #[test]

@@ -55,13 +55,25 @@ struct DictationContext: Codable, Equatable, Sendable {
     var editor: Bool
     var local: Bool
     var translateToEnglish: Bool
+    var quietVoice: Bool
     var startedAtMs: UInt64
 
     enum CodingKeys: String, CodingKey {
         case postProcess = "post_process"
         case editor, local
         case translateToEnglish = "translate_to_english"
+        case quietVoice = "quiet_voice"
         case startedAtMs = "started_at_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        postProcess = try container.decode(Bool.self, forKey: .postProcess)
+        editor = try container.decode(Bool.self, forKey: .editor)
+        local = try container.decode(Bool.self, forKey: .local)
+        translateToEnglish = try container.decode(Bool.self, forKey: .translateToEnglish)
+        quietVoice = try container.decodeIfPresent(Bool.self, forKey: .quietVoice) ?? false
+        startedAtMs = try container.decode(UInt64.self, forKey: .startedAtMs)
     }
 }
 
@@ -713,6 +725,7 @@ struct SettingsPayload: Codable, Equatable, Sendable {
     var clamshellMicrophone: String?
     var alwaysOnMicrophone: Bool?
     var muteWhileRecording: Bool?
+    var quietVoiceMode: Bool?
     var audioFeedback: Bool?
     var translateToEnglish: Bool?
     var nativeEditorEnabled: Bool?
@@ -742,6 +755,7 @@ struct SettingsPayload: Codable, Equatable, Sendable {
         case clamshellMicrophone = "clamshell_microphone"
         case alwaysOnMicrophone = "always_on_microphone"
         case muteWhileRecording = "mute_while_recording"
+        case quietVoiceMode = "quiet_voice_mode"
         case audioFeedback = "audio_feedback"
         case translateToEnglish = "translate_to_english"
         case nativeEditorEnabled = "native_editor_enabled"
@@ -904,6 +918,8 @@ struct SettingsPatch: Encodable, Equatable, Sendable {
                 next.alwaysOnMicrophone = value.boolValue
             case "mute_while_recording":
                 next.muteWhileRecording = value.boolValue
+            case "quiet_voice_mode":
+                next.quietVoiceMode = value.boolValue
             case "audio_feedback":
                 next.audioFeedback = value.boolValue
             case "translate_to_english":

@@ -1,4 +1,6 @@
-use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, VadPolicy};
+use super::{
+    apply_input_gain, AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, VadPolicy,
+};
 use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
 use handy_recorder::{AudioChunk, Sink};
 use std::sync::{mpsc, Arc, Mutex};
@@ -7,6 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 struct ScriptedVad {
     frame_samples: usize,
     hangover: Arc<Mutex<Option<usize>>>,
+    threshold: Arc<Mutex<Option<f32>>>,
     resets: Arc<Mutex<usize>>,
 }
 
@@ -27,6 +30,10 @@ impl VoiceActivityDetector for ScriptedVad {
         *self.hangover.lock().unwrap() = Some(frames);
     }
 
+    fn set_threshold(&mut self, threshold: f32) {
+        *self.threshold.lock().unwrap() = Some(threshold);
+    }
+
     fn reset(&mut self) {
         *self.resets.lock().unwrap() += 1;
     }
@@ -39,15 +46,21 @@ struct Harness {
     ready: mpsc::Receiver<()>,
     fed: Arc<Mutex<Vec<f32>>>,
     hangover: Arc<Mutex<Option<usize>>>,
+    threshold: Arc<Mutex<Option<f32>>>,
     resets: Arc<Mutex<usize>>,
 }
 
 fn harness(policy: VadPolicy) -> Harness {
+    harness_with_gain(policy, 1.0)
+}
+
+fn harness_with_gain(policy: VadPolicy, input_gain: f32) -> Harness {
     let vad = ScriptedVad {
         frame_samples: FRAME,
         ..Default::default()
     };
     let hangover = Arc::clone(&vad.hangover);
+    let threshold = Arc::clone(&vad.threshold);
     let resets = Arc::clone(&vad.resets);
     let fed = Arc::new(Mutex::new(Vec::new()));
     let on_audio: AudioFrameCallback = {
@@ -59,6 +72,7 @@ fn harness(policy: VadPolicy) -> Harness {
     let sink = CaptureSink::new(
         CaptureVad::new(Box::new(vad), 10, 20),
         policy,
+        input_gain,
         on_levels,
         on_audio,
         ready_tx,
@@ -68,6 +82,7 @@ fn harness(policy: VadPolicy) -> Harness {
         ready,
         fed,
         hangover,
+        threshold,
         resets,
     }
 }
@@ -190,6 +205,50 @@ fn quiet_gain_preserves_silence_and_does_not_clip_sudden_loud_speech() {
 }
 
 #[test]
+fn input_gain_is_identity_at_unity() {
+    for sample in [-1.0, -0.37, 0.0, 0.05, 0.99, 1.0] {
+        assert_eq!(apply_input_gain(sample, 1.0), sample);
+    }
+}
+
+#[test]
+fn input_gain_amplifies_quiet_signals_and_soft_limits_loud_ones() {
+    let boosted = apply_input_gain(0.05, 3.16);
+    assert!(boosted > 0.05);
+    assert!((boosted - 0.158).abs() < 1e-4);
+
+    for sample in [-100.0, -2.0, -0.5, 0.5, 2.0, 100.0] {
+        let output = apply_input_gain(sample, 3.16);
+        assert!((-1.0..=1.0).contains(&output), "{sample} -> {output}");
+    }
+    let limited = apply_input_gain(2.0, 3.16);
+    assert!(limited > 0.98 && limited <= 1.0);
+}
+
+#[test]
+fn quiet_voice_gain_reaches_vad_and_audio_within_full_scale() {
+    let mut h = harness_with_gain(VadPolicy::Offline, 3.16);
+    let quiet = [0.005, -0.005, 0.002, -0.002];
+    h.sink.process_chunk(chunk(&quiet, FRAME));
+    for _ in 0..40 {
+        h.sink.process_chunk(chunk(&quiet, FRAME));
+    }
+    h.sink.process_chunk(chunk(&[1.0, -1.0, 0.5, -0.5], FRAME));
+    let samples = h.sink.finish().samples;
+    assert_eq!(samples, *h.fed.lock().unwrap());
+    let first = samples.first_chunk::<FRAME>();
+    assert_eq!(
+        first,
+        Some(&[0.005 * 3.16, -0.005 * 3.16, 0.002 * 3.16, -0.002 * 3.16])
+    );
+    let last = samples.last_chunk::<FRAME>();
+    assert!(last.is_some_and(|frame| frame.iter().all(|s| (-1.0..=1.0).contains(s))));
+    for sample in samples {
+        assert!((-1.0..=1.0).contains(&sample));
+    }
+}
+
+#[test]
 fn vad_keeps_speech_frames_only() {
     let mut h = harness(VadPolicy::Offline);
     h.sink.process_chunk(chunk(&[1.0; FRAME], FRAME));
@@ -210,6 +269,17 @@ fn each_recording_resets_the_detector_with_its_policys_hangover() {
     let streaming = harness(VadPolicy::Streaming);
     assert_eq!(*streaming.hangover.lock().unwrap(), Some(20));
     assert_eq!(*streaming.resets.lock().unwrap(), 1);
+}
+
+#[test]
+fn capture_vad_updates_threshold_and_offline_hangover_without_reloading() {
+    let mut h = harness(VadPolicy::Offline);
+    let mut vad = h.sink.into_vad();
+    vad.set_threshold(0.12);
+    assert_eq!(*h.threshold.lock().unwrap(), Some(0.12));
+    vad.set_offline_hangover_frames(40);
+    assert_eq!(vad.hangover_for(VadPolicy::Offline), 40);
+    assert_eq!(vad.hangover_for(VadPolicy::Streaming), 20);
 }
 
 #[test]

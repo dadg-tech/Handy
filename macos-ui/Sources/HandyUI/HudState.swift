@@ -177,6 +177,9 @@ final class HudState {
         if snapshot.dictation?.postProcess ?? (snapshot.recordingBinding == "transcribe_with_post_process") {
             labels.append(t("Post-Edit"))
         }
+        if snapshot.dictation?.quietVoice == true {
+            labels.append(t("Quiet"))
+        }
         if snapshot.phase == "locked" || snapshot.overlayState == "locked" {
             labels.append(t("Locked"))
         }

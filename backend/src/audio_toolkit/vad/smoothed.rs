@@ -127,6 +127,10 @@ impl VoiceActivityDetector for SmoothedVad {
         self.hangover_frames = frames;
     }
 
+    fn set_threshold(&mut self, threshold: f32) {
+        self.inner_vad.set_threshold(threshold);
+    }
+
     /// Trailing run of withheld frames plus smoothing state. Interior
     /// withheld frames (before already-emitted speech) are not counted.
     fn tail_report(&self) -> Option<VadTailReport> {
@@ -220,6 +224,32 @@ mod tests {
         assert_eq!(report.withheld_voiced_frames, 1);
         assert_eq!(report.onset_counter, 1);
         assert!(!report.in_speech);
+    }
+
+    #[test]
+    fn set_threshold_forwards_to_inner_detector() {
+        use std::sync::{Arc, Mutex};
+
+        struct ThresholdVad(Arc<Mutex<Option<f32>>>);
+
+        impl VoiceActivityDetector for ThresholdVad {
+            fn push_frame<'a>(&'a mut self, _frame: &'a [f32]) -> Result<VadFrame<'a>> {
+                Ok(VadFrame::Noise)
+            }
+
+            fn frame_samples(&self) -> usize {
+                4
+            }
+
+            fn set_threshold(&mut self, threshold: f32) {
+                *self.0.lock().unwrap() = Some(threshold);
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let mut vad = SmoothedVad::new(Box::new(ThresholdVad(Arc::clone(&seen))), 3, 2, 2);
+        vad.set_threshold(0.12);
+        assert_eq!(*seen.lock().unwrap(), Some(0.12));
     }
 
     #[test]

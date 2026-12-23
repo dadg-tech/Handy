@@ -51,6 +51,16 @@ impl CaptureVad {
         self.detector.frame_samples()
     }
 
+    /// Update the detector's threshold without reloading the model.
+    pub fn set_threshold(&mut self, threshold: f32) {
+        self.detector.set_threshold(threshold);
+    }
+
+    /// Override the offline post-speech hangover tail (in detector frames).
+    pub fn set_offline_hangover_frames(&mut self, frames: usize) {
+        self.offline_hangover_frames = frames;
+    }
+
     /// Post-speech hangover tail (in detector frames) for the given policy.
     /// `Disabled` never reaches the detector, so it maps to the offline value.
     fn hangover_for(&self, policy: VadPolicy) -> usize {
@@ -123,7 +133,9 @@ pub struct CapturedAudio {
 pub struct CaptureSink {
     vad: CaptureVad,
     policy: VadPolicy,
+    input_gain: f32,
     preamp: QuietPreamp,
+    gain_buffer: Vec<f32>,
     visualizer: AudioVisualiser,
     on_levels: LevelCallback,
     on_audio: AudioFrameCallback,
@@ -138,6 +150,30 @@ pub struct CaptureSink {
 /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
 const VISUALIZER_WINDOW: usize = 512;
 const VISUALIZER_BUCKETS: usize = 16;
+
+/// Linear region before the soft limiter bends toward full scale. Limiting
+/// starts just below 1.0 so boost never produces hard clipping.
+const SOFT_LIMIT_THRESHOLD: f32 = 0.98;
+
+/// Boost a sample by `gain` and smoothly saturate anything above the soft
+/// threshold, keeping the result inside `[-1.0, 1.0]`. At `gain == 1.0` this
+/// is the exact identity.
+pub(crate) fn apply_input_gain(sample: f32, gain: f32) -> f32 {
+    if gain == 1.0 {
+        return sample;
+    }
+    let amplified = sample * gain;
+    let magnitude = amplified.abs();
+    if !magnitude.is_finite() {
+        return amplified.clamp(-1.0, 1.0);
+    }
+    if magnitude <= SOFT_LIMIT_THRESHOLD {
+        return amplified;
+    }
+    let ceiling = 1.0 - SOFT_LIMIT_THRESHOLD;
+    let over = (magnitude - SOFT_LIMIT_THRESHOLD) / ceiling;
+    amplified.signum() * (SOFT_LIMIT_THRESHOLD + ceiling * over.tanh())
+}
 
 struct QuietPreamp {
     gain: f32,
@@ -187,6 +223,7 @@ impl CaptureSink {
     pub fn new(
         mut vad: CaptureVad,
         policy: VadPolicy,
+        input_gain: f32,
         on_levels: LevelCallback,
         on_audio: AudioFrameCallback,
         ready: mpsc::Sender<()>,
@@ -201,8 +238,10 @@ impl CaptureSink {
                 gain: 1.0,
                 buffer: Vec::with_capacity(vad.frame_samples()),
             },
+            gain_buffer: Vec::with_capacity(vad.frame_samples()),
             vad,
             policy,
+            input_gain: input_gain.max(1.0),
             visualizer: AudioVisualiser::new(
                 constants::WHISPER_SAMPLE_RATE,
                 VISUALIZER_WINDOW,
@@ -278,11 +317,29 @@ impl Sink for CaptureSink {
 
         // Mono by construction: the recorder mixes down or picks one channel.
         let real = &chunk.samples[..chunk.valid_frames];
-        if let Some(levels) = self.visualizer.feed(real) {
-            (self.on_levels)(levels);
-        }
-
-        let frame = self.preamp.apply(chunk.samples, chunk.valid_frames);
+        let frame = if self.input_gain > 1.0 {
+            self.gain_buffer.clear();
+            self.gain_buffer
+                .extend(chunk.samples.iter().enumerate().map(|(index, &sample)| {
+                    if index < chunk.valid_frames {
+                        apply_input_gain(sample, self.input_gain)
+                    } else {
+                        sample
+                    }
+                }));
+            if let Some(levels) = self
+                .visualizer
+                .feed(&self.gain_buffer[..chunk.valid_frames])
+            {
+                (self.on_levels)(levels);
+            }
+            self.gain_buffer.as_slice()
+        } else {
+            if let Some(levels) = self.visualizer.feed(real) {
+                (self.on_levels)(levels);
+            }
+            self.preamp.apply(chunk.samples, chunk.valid_frames)
+        };
         let filter_audio = self.policy != VadPolicy::Disabled;
         if !filter_audio {
             Self::emit(&mut self.samples, &self.on_audio, &frame[..real.len()]);

@@ -56,6 +56,10 @@ struct DictationSettingsView: View {
                 note("Mute While Recording takes priority over lowering volume.")
             }
             note("Pausing media works independently of lowering volume.")
+            toggle("Quiet Voice", settings.quietVoiceMode) {
+                ["quiet_voice_mode": .bool($0)]
+            }
+            note("Uses a lower voice-detection threshold and soft input boost so soft speech is captured without clipping.")
             RoseToggleRow(title: t("Insert on Pause"), isOn: Binding(
                 get: { settings.midRecordingPartialSend },
                 set: { enabled in
