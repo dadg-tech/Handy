@@ -41,7 +41,7 @@ impl Backend {
     pub fn new() -> Self {
         Self(Arc::new(Services {
             state: <state::TypeMap![Send + Sync]>::new(),
-            paths: Paths,
+            paths: Paths::new(),
             exit: AtomicI32::new(-1),
         }))
     }
@@ -116,17 +116,39 @@ impl Backend {
     }
 }
 
-pub struct Paths;
+pub struct Paths {
+    #[cfg(test)]
+    test_root: tempfile::TempDir,
+}
 impl Paths {
+    fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            test_root: tempfile::Builder::new()
+                .prefix("handy-test-")
+                .tempdir()
+                .expect("create isolated test data directory"),
+        }
+    }
     pub fn home_dir(&self) -> Result<PathBuf> {
         std::env::home_dir().context("home directory unavailable")
     }
     pub fn app_data_dir(&self) -> Result<PathBuf> {
+        #[cfg(test)]
+        {
+            Ok(self.test_root.path().join("app_data"))
+        }
+        #[cfg(not(test))]
         Ok(self
             .home_dir()?
             .join("Library/Application Support/com.pais.handy"))
     }
     pub fn app_log_dir(&self) -> Result<PathBuf> {
+        #[cfg(test)]
+        {
+            Ok(self.test_root.path().join("logs"))
+        }
+        #[cfg(not(test))]
         Ok(self.home_dir()?.join("Library/Logs/com.pais.handy"))
     }
     pub fn resource_dir(&self) -> Result<PathBuf> {
@@ -135,5 +157,34 @@ impl Paths {
             return Ok(dir.with_file_name("Resources"));
         }
         Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_backends_never_use_real_user_app_data_or_log_dirs() {
+        let first = Backend::new();
+        let second = Backend::new();
+        let real_data = first
+            .path()
+            .home_dir()
+            .unwrap()
+            .join("Library/Application Support/com.pais.handy");
+        let real_logs = first
+            .path()
+            .home_dir()
+            .unwrap()
+            .join("Library/Logs/com.pais.handy");
+
+        let first_data = first.path().app_data_dir().unwrap();
+        let second_data = second.path().app_data_dir().unwrap();
+        let first_logs = first.path().app_log_dir().unwrap();
+
+        assert!(!first_data.starts_with(&real_data));
+        assert!(!first_logs.starts_with(&real_logs));
+        assert_ne!(first_data, second_data);
     }
 }
