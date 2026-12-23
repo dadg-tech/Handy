@@ -1496,18 +1496,24 @@ pub(crate) fn http_stt_changes(
 }
 
 #[cfg(test)]
+struct TestSettingsPath(std::path::PathBuf);
+
+#[cfg(test)]
+struct TestSettingsTempDir(#[allow(dead_code)] tempfile::TempDir);
+
+#[cfg(test)]
 pub(crate) fn backend_with_settings(settings: AppSettings) -> Backend {
-    let app = Backend::new();
-    app.manage(SettingsCache::new(Some(settings), false));
+    let dir = tempfile::tempdir().expect("create isolated test settings tempdir");
+    let path = dir.path().join(SETTINGS_STORE_PATH);
+    let app = backend_with_settings_path(settings, &path);
+    app.manage(TestSettingsTempDir(dir));
     app
 }
 
 #[cfg(test)]
-struct TestSettingsPath(std::path::PathBuf);
-
-#[cfg(test)]
 pub(crate) fn backend_with_settings_path(settings: AppSettings, path: &std::path::Path) -> Backend {
-    let app = backend_with_settings(settings);
+    let app = Backend::new();
+    app.manage(SettingsCache::new(Some(settings), false));
     app.manage(TestSettingsPath(path.to_path_buf()));
     app
 }
@@ -1549,9 +1555,15 @@ fn save_store(
 
 fn settings_path(app: &Backend) -> anyhow::Result<std::path::PathBuf> {
     #[cfg(test)]
-    if let Some(path) = app.try_state::<TestSettingsPath>() {
-        return Ok(path.0.clone());
+    {
+        if let Some(path) = app.try_state::<TestSettingsPath>() {
+            return Ok(path.0.clone());
+        }
+        anyhow::bail!(
+            "Refusing to access real user settings_store.json in tests without TestSettingsPath"
+        );
     }
+    #[cfg(not(test))]
     Ok(app.path().app_data_dir()?.join(SETTINGS_STORE_PATH))
 }
 
