@@ -59,6 +59,9 @@ struct MainWindowView: View {
     @Bindable var model: MainWindowModel
     let client: ControlApiClient
 
+    var sidebarWidth: CGFloat = 192
+    var rowHeight: CGFloat = 29
+
     @Namespace private var sidebarSelection
     @ViewState private var dictationSettings = DictationSettingsState()
     @Environment(\.roseMotion) private var motion
@@ -88,10 +91,12 @@ struct MainWindowView: View {
             guard model.connected, model.windowVisible, model.selectedSection != .models else { return }
             await model.refreshModels(client: client, force: false)
         }
+        #if !HANDY_PREVIEW
         .task(id: model.connected) {
             guard model.connected else { return }
             await model.evaluateOnboardingPresentation(client: client)
         }
+        #endif
     }
 
     private var sidebar: some View {
@@ -101,10 +106,10 @@ struct MainWindowView: View {
                     ForEach(SidebarGroup.allCases) { group in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(t(group.rawValue).uppercased())
-                                .font(.caption2.weight(.semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .tracking(model.appearance.appLanguage == .ru ? 0.6 : 1.0)
                                 .lineLimit(1)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.supportingText)
                                 .padding(.leading, 10)
                                 .padding(.bottom, 3)
                                 .accessibilityAddTraits(.isHeader)
@@ -122,7 +127,7 @@ struct MainWindowView: View {
             ConnectionStatusFooter(model: model, client: client,
                                    active: model.hud.isRecordingLike || model.hud.snapshot.voiceSpeaking)
         }
-        .frame(width: 192)
+        .frame(width: sidebarWidth)
         .background(palette.sidebarFill)
     }
 
@@ -141,7 +146,7 @@ struct MainWindowView: View {
             }
             .font(.callout.weight(selected ? .semibold : .regular))
             .padding(.horizontal, 9)
-            .frame(height: 29)
+            .frame(height: rowHeight)
             .background {
                 if selected {
                     shape.fill(palette.activeFill)
@@ -156,6 +161,9 @@ struct MainWindowView: View {
         }
         .rosePlainButton()
         .disabled((model.navigationLocked && !selected) || (section == .meetings && !model.connected))
+        #if HANDY_PREVIEW
+        .previewTarget(section.rawValue)
+        #endif
         .help(t(section.title))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -174,6 +182,9 @@ struct MainWindowView: View {
                             .contentShape(Rectangle())
                     }
                     .rosePlainButton()
+                    #if HANDY_PREVIEW
+                    .previewTarget("collapse")
+                    #endif
                     .help(t(model.sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar"))
                     Text(t(model.selectedSection.title))
                         .font(.headline)
@@ -230,6 +241,9 @@ struct MainWindowView: View {
         case .voiceMode:
             VoiceModeView(client: client, model: model.voice, hud: model.hud,
                           visible: model.visibleSection == .voiceMode)
+        case .appearance:
+            AppearanceSettingsView(model: model, client: client)
+                .rememberScroll(model.scrollOffsets, for: .appearance)
         case .advanced:
             AdvancedSettingsView(model: model, client: client, dictationSettings: dictationSettings)
                 .rememberScroll(model.scrollOffsets, for: .advanced)
@@ -251,15 +265,11 @@ struct MainWindowView: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            if model.settings == nil || model.selectedSection == .general {
-                Button(t("Retry")) {
-                    Task {
-                        await model.refreshSettings(client: client)
-                        if model.selectedSection == .general { await model.refreshAudioDevices(client: client) }
-                    }
-                }
-                .buttonStyle(RosePillButtonStyle())
+            Button(t(model.connected ? "Refresh" : "Retry Connection")) {
+                Task { await model.recover(client: client) }
             }
+            .buttonStyle(RosePillButtonStyle())
+            .disabled(model.recovering)
             Button(t("Dismiss")) {
                 model.lastError = nil
             }
@@ -290,32 +300,20 @@ struct ConnectionStatusFooter: View {
         VStack(spacing: 0) {
             Divider()
             Menu {
-                let downloaded = model.models.filter(\.isDownloaded)
-                if downloaded.isEmpty {
-                    Button(t("No Downloaded Models")) {}
-                        .disabled(true)
-                }
-                ForEach(downloaded) { entry in
-                    Button {
-                        Task { await model.selectModel(entry, client: client) }
-                    } label: {
-                        if entry.id == model.selectedModelId {
-                            Label(entry.name, systemImage: "checkmark")
-                        } else {
-                            Text(entry.name)
+                if model.connected {
+                    modelActions
+                } else {
+                    Button(t("Retry Connection"), systemImage: "arrow.clockwise") {
+                        Task { await model.recover(client: client) }
+                    }
+                    .disabled(model.recovering)
+                    Button(t("Open Logs Folder"), systemImage: "folder") {
+                        // Offline recovery cannot depend on the engine's open-folder endpoint.
+                        let logs = URL.homeDirectory.appending(path: "Library/Logs/com.pais.handy", directoryHint: .isDirectory)
+                        if !NSWorkspace.shared.open(logs) {
+                            model.lastError = "Could not open the logs folder."
                         }
                     }
-                    .disabled(model.isUnloadingModel)
-                }
-                Divider()
-                if model.modelLoadStatus?.isLoaded == true {
-                    Button(t("Unload Model")) {
-                        Task { await model.unloadModel(client: client) }
-                    }
-                    .disabled(model.isUnloadingModel)
-                }
-                Button(t("Manage Models…")) {
-                    model.selectedSection = .models
                 }
             } label: {
                 let shape = RoundedRectangle(cornerRadius: 7)
@@ -336,10 +334,8 @@ struct ConnectionStatusFooter: View {
                 .background {
                     shape.fill(.primary.opacity(0.04))
                     shape.strokeBorder(.primary.opacity(0.08))
-                    if model.connected {
-                        HoverFillOverlay(kind: .roundedRect(7), color: NSColor.labelColor.withAlphaComponent(0.08))
-                            .accessibilityHidden(true)
-                    }
+                    HoverFillOverlay(kind: .roundedRect(7), color: NSColor.labelColor.withAlphaComponent(0.08))
+                        .accessibilityHidden(true)
                 }
                 .contentShape(shape)
             }
@@ -347,11 +343,41 @@ struct ConnectionStatusFooter: View {
             .rosePlainButton()
             .menuIndicator(.hidden)
             .labelStyle(.titleAndIcon)
-            .accessibilityLabel(t("Select Model"))
+            .accessibilityLabel(t(model.connected ? "Select Model" : "Connection Options"))
             .accessibilityValue(statusText)
-            .disabled(!model.connected)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+        }
+    }
+
+    @ViewBuilder
+    private var modelActions: some View {
+        let downloaded = model.models.filter(\.isDownloaded)
+        if downloaded.isEmpty {
+            Button(t("No Downloaded Models")) {}
+                .disabled(true)
+        }
+        ForEach(downloaded) { entry in
+            Button {
+                Task { await model.selectModel(entry, client: client) }
+            } label: {
+                if entry.id == model.selectedModelId {
+                    Label(entry.name, systemImage: "checkmark")
+                } else {
+                    Text(entry.name)
+                }
+            }
+            .disabled(model.isUnloadingModel)
+        }
+        Divider()
+        if model.modelLoadStatus?.isLoaded == true {
+            Button(t("Unload Model")) {
+                Task { await model.unloadModel(client: client) }
+            }
+            .disabled(model.isUnloadingModel)
+        }
+        Button(t("Manage Models…")) {
+            model.selectedSection = .models
         }
     }
 }

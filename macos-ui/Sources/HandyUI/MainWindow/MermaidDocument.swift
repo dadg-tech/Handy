@@ -129,6 +129,11 @@ struct MermaidViewport: Equatable {
     private(set) var zoom: CGFloat = 1
     private(set) var offset: CGSize = .zero
 
+    func origin(in size: CGSize) -> CGPoint {
+        CGPoint(x: offset.width + size.width * (1 - zoom) / 2,
+                y: offset.height + size.height * (1 - zoom) / 2)
+    }
+
     mutating func adjust(factor: CGFloat = 1, drag: CGSize = .zero, in size: CGSize) {
         let previous = zoom
         zoom = min(8, max(1, zoom * factor))

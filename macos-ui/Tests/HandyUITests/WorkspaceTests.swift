@@ -83,7 +83,16 @@ struct WorkspaceTests {
         model.settings?.privacyModeRamOnly = true
         #expect(!menu.validateMenuItem(open))
         let view = try #require(app.mainMenu?.item(withTitle: "View")?.submenu)
-        #expect(view.item(withTitle: "Meetings")?.keyEquivalent == "4")
+        let shortcuts = ["Voice Studio", "History", "Models", "Meetings", "Post-Processing",
+                         "Automation", "General", "Advanced", "Appearance"]
+        for (index, title) in shortcuts.enumerated() {
+            #expect(view.item(withTitle: title)?.keyEquivalent == String(index + 1))
+        }
+        let pages = view.items.compactMap { $0.representedObject as? MainWindowSection }
+        #expect(pages == SidebarGroup.allCases.flatMap { $0.sections(debugMode: false) }.filter { $0 != .about })
+        let settings = try #require(app.mainMenu?.items.first?.submenu?.item(withTitle: "Settings…"))
+        #expect(settings.keyEquivalent == ",")
+        #expect(settings.representedObject as? MainWindowSection == .general)
         #expect(view.item(withTitle: "Debug Mode")?.keyEquivalentModifierMask == [.command, .shift])
         let sidebar = try #require(view.item(withTitle: "Hide Sidebar"))
         model.sidebarCollapsed = true
@@ -91,6 +100,9 @@ struct WorkspaceTests {
         #expect(sidebar.title == "Show Sidebar")
         model.settings?.appLanguage = "ru"
         menu.install()
-        #expect(app.mainMenu?.item(withTitle: "Вид")?.submenu?.item(withTitle: "История")?.keyEquivalent == "2")
+        let localizedView = try #require(app.mainMenu?.item(withTitle: "Вид")?.submenu)
+        #expect(localizedView.item(withTitle: "История")?.keyEquivalent == "2")
+        #expect(localizedView.item(withTitle: "Оформление")?.keyEquivalent == "9")
+        #expect(localizedView.item(withTitle: "Голосовая студия")?.keyEquivalent == "1")
     }
 }

@@ -27,9 +27,11 @@ struct MeetingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if !HANDY_PREVIEW
         .task { await model.observe(client: client) }
         .task(id: model.query) { await model.refreshList(client: client) }
         .task(id: model.selectedID) { await model.refreshDetail(client: client) }
+        #endif
         .onDisappear { model.stopPlayback() }
         .confirmationDialog(t("Save meeting recording?"), isPresented: $model.confirmSave, titleVisibility: .visible) {
             Button(t("Save and Transcribe")) {

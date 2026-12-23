@@ -49,51 +49,20 @@ struct GeneralSettingsView: View {
 
     var body: some View {
         RoseSettingsPage {
-            RoseSectionCard(t("Interface")) {
-                RoseSettingRow(title: t("App Language")) {
-                    RoseSegmentedPill(title: t("App Language"), selection: appLanguageBinding,
-                                      options: ["auto", "en", "ru"]) {
-                        ["auto": t("Auto"), "en": "English", "ru": "Русский"][$0] ?? $0
-                    }
-                }
-                RoseSettingRow(title: t("Appearance")) {
-                    RoseSegmentedPill(title: t("Appearance"), selection: themeBinding,
-                                      options: ["system", "light", "dark"]) {
-                        ["system": t("System"), "light": t("Light"), "dark": t("Dark")][$0] ?? $0
-                    }
-                }
-            }
             shortcutsSection
             audioSection
             languageAndBehaviorSection
-            hudAndOverlaySection
         }
-
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: shortcutSheetBinding) {
             ShortcutRecorderSheet(model: model, client: client)
         }
     }
 
-    private var appLanguageBinding: Binding<String> {
-        Binding(get: {
-            let raw = model.settings?.appLanguage?.lowercased() ?? ""
-            return raw.isEmpty || raw == "auto" ? "auto" : AppLanguage.resolve(raw).rawValue
-        }, set: { value in
-            Task { await model.updateSettings(SettingsPatch(["app_language": .string(value)]), client: client) }
-        })
-    }
-
-    private var themeBinding: Binding<String> {
-        Binding(get: { model.appearance.theme }, set: { value in
-            Task { await model.updateSettings(SettingsPatch(["theme": .string(value)]), client: client) }
-        })
-    }
-
     // MARK: - Shortcuts
 
     private var shortcutsSection: some View {
-        RoseSectionCard {
+        RoseSectionCard(rowPadding: 4) {
             if model.shortcutBindings.isEmpty {
                 Text(t("Shortcuts appear once Handy connects."))
                     .font(.callout)
@@ -106,9 +75,7 @@ struct GeneralSettingsView: View {
         } header: {
             Text(t("Shortcuts"))
         } footer: {
-            Text(t("Global shortcuts are suspended while you record a new key combination."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Text(t("Click a shortcut to change it. Global shortcuts pause while you record a new one."))
         }
     }
 
@@ -186,8 +153,6 @@ struct GeneralSettingsView: View {
             Text(t("Audio"))
         } footer: {
             Text(t("Clamshell microphone is used when the lid is closed."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -292,27 +257,10 @@ struct GeneralSettingsView: View {
                 key: "auto_submit",
                 value: model.settings?.autoSubmit ?? false
             )
-            toggleRow(
-                t("Show in Menu Bar"),
-                key: "show_tray_icon",
-                value: model.settings?.showTrayIcon ?? true
-            )
-            toggleRow(
-                t("Start Hidden"),
-                key: "start_hidden",
-                value: model.settings?.startHidden ?? false
-            )
-            toggleRow(
-                t("Launch at Login"),
-                key: "autostart_enabled",
-                value: model.settings?.autostartEnabled ?? false
-            )
         } header: {
             Text(t("Language & Behavior"))
         } footer: {
             Text(t("Hold or Toggle records while the shortcut is held, or locks recording after a tap."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -344,60 +292,6 @@ struct GeneralSettingsView: View {
         )
     }
 
-    // MARK: - HUD & Overlay
-
-    private var hudAndOverlaySection: some View {
-        RoseSectionCard {
-            RoseMenuPickerRow(t("Overlay Style"), selection: overlayStyleBinding) {
-                Text(t("Live")).tag("live")
-                Text(t("Compact")).tag("minimal")
-                Text(t("None")).tag("none")
-            }
-
-            RoseMenuPickerRow(t("Overlay Position"), selection: overlayPositionBinding) {
-                Text(t("Top")).tag("top")
-                Text(t("Bottom")).tag("bottom")
-            }
-        } header: {
-            Text(t("HUD & Overlay"))
-        } footer: {
-            Text(t("The overlay sits under the menu bar or at the bottom of the screen on external displays."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var overlayStyleBinding: Binding<String> {
-        Binding(
-            get: {
-                let style = model.settings?.overlayStyle
-                return ["live", "minimal", "none"].contains(style ?? "") ? (style ?? "live") : "live"
-            },
-            set: { value in
-                Task {
-                    await model.updateSettings(
-                        SettingsPatch(["overlay_style": .string(value)]),
-                        client: client
-                    )
-                }
-            }
-        )
-    }
-
-    private var overlayPositionBinding: Binding<String> {
-        Binding(
-            get: { model.settings?.overlayPosition == "bottom" ? "bottom" : "top" },
-            set: { value in
-                Task {
-                    await model.updateSettings(
-                        SettingsPatch(["overlay_position": .string(value)]),
-                        client: client
-                    )
-                }
-            }
-        )
-    }
-
     // MARK: - Shared rows
 
     private func toggleRow(_ title: String, key: String, value: Bool) -> some View {
@@ -419,7 +313,14 @@ struct GeneralSettingsView: View {
     }
 }
 
+// The engine may still send the original name in saved shortcut metadata.
+extension ShortcutBindingInfo {
+    var displayName: String { id == "voice_mode" ? MainWindowSection.voiceMode.title : name }
+    var displayDescription: String { id == "voice_mode" ? "Start or stop a voice conversation." : description }
+}
+
 private struct ShortcutBindingRow: View {
+    @Environment(\.rosePalette) private var palette
     @Environment(\.strings) private var t
     let binding: ShortcutBindingInfo
     @Bindable var model: MainWindowModel
@@ -428,28 +329,48 @@ private struct ShortcutBindingRow: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(t(binding.name))
+                Text(t(binding.displayName))
                     .font(.body.weight(.medium))
-                if !binding.description.isEmpty {
-                    Text(t(binding.description))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if !binding.displayDescription.isEmpty {
+                    Text(t(binding.displayDescription))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.supportingText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
-            KeycapBadge(binding: binding.currentBinding)
-            Button(t("Record")) {
+            if binding.currentBinding != binding.defaultBinding {
+                Button {
+                    Task { await model.resetShortcut(id: binding.id, client: client) }
+                } label: {
+                    Text(t("Reset")).frame(minHeight: 20)
+                }
+                .accessibilityLabel(t("Reset") + " " + t(binding.displayName))
+            }
+            let keys = ShortcutKeyFormatter.displayName(for: binding.currentBinding, language: t.language)
+            Button {
                 model.presentShortcutRecorder(for: binding)
+            } label: {
+                Text(keys)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .padding(.horizontal, 6)
+                    .frame(width: 116, height: 30)
+                    .background {
+                        let shape = RoundedRectangle(cornerRadius: 7)
+                        shape.fill(palette.label.opacity(0.045))
+                        shape.strokeBorder(palette.hairline)
+                        HoverFillOverlay(kind: .roundedRect(7), color: NSColor.labelColor.withAlphaComponent(0.08))
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
             }
-            .controlSize(.small)
-            Button(t("Reset")) {
-                Task { await model.resetShortcut(id: binding.id, client: client) }
-            }
-            .controlSize(.small)
-            .disabled(binding.currentBinding == binding.defaultBinding)
+            .rosePlainButton()
+            .help(t("Record Shortcut"))
+            .accessibilityLabel(t("Record Shortcut") + " — " + t(binding.displayName))
+            .accessibilityValue(keys)
         }
-        .padding(.vertical, 2)
     }
 }
 
@@ -468,7 +389,7 @@ struct ShortcutRecorderSheet: View {
             Text(t("Record Shortcut"))
                 .font(.headline)
             if let binding = model.recordingShortcut {
-                Text(t(binding.name))
+                Text(t(binding.displayName))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

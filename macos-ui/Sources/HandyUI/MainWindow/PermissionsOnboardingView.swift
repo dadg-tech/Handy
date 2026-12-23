@@ -1,5 +1,24 @@
 import SwiftUI
 
+enum SetupPermission: String {
+    case microphone, accessibility
+
+    enum Action { case request, settings }
+
+    func action(for status: PermissionsStatus?, requested: Bool) -> Action? {
+        guard let status else { return nil }
+        switch self {
+        case .microphone:
+            if status.microphoneAuthorized { return nil }
+            return status.microphone == "not_determined" && !requested ? .request : .settings
+        case .accessibility:
+            if status.accessibility { return nil }
+            // The AX prompt registers Handy in the system list on first use.
+            return requested || status.onboardingCompleted ? .settings : .request
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class PermissionsOnboardingModel {
@@ -18,26 +37,37 @@ final class PermissionsOnboardingModel {
         }
     }
 
-    func grant(kind: String, client: ControlApiClient) async {
+    private var requested: Set<SetupPermission> = []
+
+    func action(for permission: SetupPermission) -> SetupPermission.Action? {
+        permission.action(for: status, requested: requested.contains(permission))
+    }
+
+    func perform(_ permission: SetupPermission, client: ControlApiClient) async {
+        guard !busy, let action = action(for: permission) else { return }
         busy = true
         defer { busy = false }
         do {
-            status = try await client.requestPermission(kind: kind)
-            await refresh(client: client)
+            switch action {
+            case .request:
+                requested.insert(permission)
+                status = try await client.requestPermission(kind: permission.rawValue)
+            case .settings:
+                _ = try await client.openPermissionSettings(kind: permission.rawValue)
+            }
+            lastError = nil
         } catch {
-            lastError = "Could not request permission. Try opening System Settings."
+            lastError = action == .request
+                ? "Could not request permission. Try opening System Settings."
+                : "Could not open System Settings."
         }
     }
 
-    func openSettings(kind: String, client: ControlApiClient) async {
+    func refreshOnReturn(client: ControlApiClient) async {
+        guard !busy, !choosingModel else { return }
         busy = true
         defer { busy = false }
-        do {
-            _ = try await client.openPermissionSettings(kind: kind)
-            lastError = nil
-        } catch {
-            lastError = "Could not open System Settings."
-        }
+        await refresh(client: client)
     }
 
     private func loadModels(window: MainWindowModel, client: ControlApiClient) async throws {
@@ -143,7 +173,7 @@ struct PermissionsOnboardingView: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.choosingModel && !window.hasSelectedDownload)
+                .disabled(model.choosingModel ? !window.hasSelectedDownload : model.status?.isReady != true)
             }
         }
         .buttonStyle(RosePillButtonStyle())
@@ -151,10 +181,15 @@ struct PermissionsOnboardingView: View {
         .padding(24)
         .frame(width: 540)
         .modifier(RoseGlassCard())
+        #if !HANDY_PREVIEW
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.refreshOnReturn(client: client) }
+        }
         .task {
             model.choosingModel = false
             await model.recheck(window: window, client: client)
         }
+        #endif
     }
 
     private var permissions: some View {
@@ -166,12 +201,18 @@ struct PermissionsOnboardingView: View {
                 .fixedSize(horizontal: false, vertical: true)
             permissionCard(
                 title: t("Microphone"), systemImage: "mic.fill", statusText: microphoneStatusText,
-                granted: model.status?.microphoneAuthorized == true, kind: "microphone"
+                granted: model.status?.microphoneAuthorized == true, kind: .microphone
             )
             permissionCard(
                 title: t("Accessibility"), systemImage: "accessibility", statusText: accessibilityStatusText,
-                granted: model.status?.accessibility == true, kind: "accessibility"
+                granted: model.status?.accessibility == true, kind: .accessibility
             )
+            if let status = model.status, !status.accessibility || model.action(for: .microphone) == .settings {
+                Text(t("Turn on Handy in System Settings, then return here and recheck."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -244,7 +285,7 @@ struct PermissionsOnboardingView: View {
         systemImage: String,
         statusText: String,
         granted: Bool,
-        kind: String
+        kind: SetupPermission
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
@@ -260,19 +301,23 @@ struct PermissionsOnboardingView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
-                    .foregroundStyle(granted ? RoseGlass.moss : RoseGlass.amber)
-            }
-            HStack(spacing: 8) {
-                Button(t("Grant")) {
-                    Task { await model.grant(kind: kind, client: client) }
+                if granted {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(RoseGlass.moss)
+                        .accessibilityHidden(true)
+                } else if let action = model.action(for: kind) {
+                    Button(t(action == .request ? "Grant" : "Open System Settings")) {
+                        Task { await model.perform(kind, client: client) }
+                    }
+                    .accessibilityHint(title)
                 }
-                .disabled(granted)
-                Button(t("Open System Settings")) {
-                    Task { await model.openSettings(kind: kind, client: client) }
-                }
             }
-            .controlSize(.small)
+            if kind == .microphone, model.status?.microphone == "restricted" {
+                Text(t("Microphone access is restricted. Check your Mac’s restrictions."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .modifier(RoseGlassCard())

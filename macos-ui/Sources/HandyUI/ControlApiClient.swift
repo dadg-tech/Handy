@@ -24,11 +24,15 @@ actor ControlApiClient {
     private var discovery: ControlDiscovery?
     private var streamTask: Task<Void, Never>?
     private var running = false
+    private var streamConnected = false
     private var handlers: Handlers?
     private var reconnectDelay: TimeInterval = 0.25
     private let enginePID: Int32?
+    private let discoveryFile: URL
 
-    init(enginePID: Int32? = nil, session: URLSession? = nil) {
+    init(enginePID: Int32? = nil, session: URLSession? = nil,
+         discoveryFile: URL = URL(fileURLWithPath: ControlApiClient.discoveryPath())) {
+        self.discoveryFile = discoveryFile
         self.enginePID = enginePID
         if let session {
             self.session = session
@@ -52,8 +56,17 @@ actor ControlApiClient {
         }
     }
 
+    // Interrupt discovery, connection or backoff without replacing the UI handlers.
+    func retryConnection() {
+        guard running, !streamConnected else { return }
+        streamTask?.cancel()
+        discovery = nil
+        streamTask = Task { [weak self] in await self?.runLoop() }
+    }
+
     func stop() {
         running = false
+        streamConnected = false
         streamTask?.cancel()
         streamTask = nil
         let disconnected = handlers?.onDisconnected
@@ -72,8 +85,7 @@ actor ControlApiClient {
     }
 
     func loadDiscovery() throws -> ControlDiscovery {
-        let url = URL(fileURLWithPath: Self.discoveryPath())
-        guard let data = try? Data(contentsOf: url) else { throw ControlApiError.discoveryMissing }
+        guard let data = try? Data(contentsOf: discoveryFile) else { throw ControlApiError.discoveryMissing }
         let decoded = try Self.decodeDiscovery(data, enginePID: enginePID)
         discovery = decoded
         return decoded
@@ -293,6 +305,7 @@ actor ControlApiClient {
     // MARK: - Stream loop
 
     private func runLoop() async {
+        guard !Task.isCancelled else { return }
         reconnectDelay = 0.25
         while running && !Task.isCancelled {
             do {
@@ -304,13 +317,18 @@ actor ControlApiClient {
             } catch ControlApiError.cancelled {
                 break
             } catch {
+                guard !Task.isCancelled else { return }
+                streamConnected = false
                 handlers?.onDisconnected()
                 discovery = nil
                 let nanos = UInt64(reconnectDelay * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanos)
+                guard !Task.isCancelled else { return }
                 reconnectDelay = min(reconnectDelay * 2, 5.0)
             }
         }
+        guard !Task.isCancelled else { return }
+        streamConnected = false
         handlers?.onDisconnected()
     }
 
@@ -326,6 +344,8 @@ actor ControlApiClient {
             throw ControlApiError.httpStatus(http.statusCode, "SSE failed")
         }
 
+        try Task.checkCancellation()
+        streamConnected = true
         handlers?.onConnected()
 
         var parser = SseParser()

@@ -26,7 +26,8 @@ struct MermaidExpandButton: View {
     }
 }
 
-private struct MermaidViewer: View {
+struct MermaidViewer: View {
+    @Environment(\.rosePalette) private var palette
     @MainActor private final class Controls: ObservableObject {
         @Published var viewport = MermaidViewport()
         @Published var exportError: String?
@@ -102,13 +103,15 @@ private struct MermaidViewer: View {
                 .keyboardShortcut("-").disabled(controls.viewport.zoom <= 1).help(t("Zoom out"))
             Button { controls.viewport = MermaidViewport() } label: {
                 Text(adjusted(in: size).zoom, format: .percent.precision(.fractionLength(0)))
-                    .monospacedDigit().frame(width: 46)
+                    .monospacedDigit().foregroundStyle(palette.label).frame(width: 46)
             }
             .keyboardShortcut("0").help(t("Fit diagram")).accessibilityLabel(t("Fit diagram"))
             Button(t("Zoom in"), systemImage: "plus") { controls.viewport.adjust(factor: 1.25, in: size) }
                 .keyboardShortcut("=").disabled(controls.viewport.zoom >= 8).help(t("Zoom in"))
         }
         .labelStyle(.iconOnly)
+        .buttonStyle(RosePillButtonStyle(glass: true))
+        .handyGlassGroup(spacing: 8, opaque: palette.opaque)
     }
 
     private func export() {
@@ -116,7 +119,7 @@ private struct MermaidViewer: View {
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = title.replacingOccurrences(of: "/", with: "-") + ".png"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let renderer = ImageRenderer(content: MermaidCanvasView(document: document)
+        let renderer = ImageRenderer(content: MermaidCanvasView(document: document, animatesFlow: false)
             .frame(width: 1200, height: 800).background(.white).environment(\.colorScheme, .light))
         renderer.scale = 2
         do {

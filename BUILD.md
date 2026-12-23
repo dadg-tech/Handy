@@ -16,6 +16,28 @@ With [mise](https://mise.jdx.dev/), review `mise.toml`, then run `mise trust`, `
 
 Release builds keep UI crash symbols in `backend/target/release/HandyUI.dSYM` outside the signed app. Archive it with the corresponding build for symbolication.
 
+## SwiftUI preview in T3 Code
+
+Run `./scripts/preview.py` from the repository root with Python 3.9+ and Swift 6.
+Open `http://127.0.0.1:18425/` in T3's right browser panel. Set `HANDY_PREVIEW_PORT`
+to choose another local port. Stop the preview with Control-C.
+
+Click the sidebar or choose a screen from the toolbar. Use **Tall window** to inspect
+long settings pages and **100%** for native sizing. Theme, language, HUD and sidebar
+layout changes stay in the preview. To keep a layout, edit the defaults in
+`macos-ui/Sources/HandyUI/MainWindow/MainWindowView.swift` and reset the sliders.
+
+Choose **HUD · Motion preview** for a 5.4-second loop of the native notch,
+voice orb, waveform and live text. It takes a few seconds to render using
+sample events. Reduce Motion keeps the sample still. The screen picker also
+includes individual Voice Studio states, the menu bar popover and a diagram.
+
+The tool watches Swift sources and the package manifest. It builds a separate
+ad-hoc signed app in `macos-ui/.build/preview` and renders SwiftUI frames using
+sample data without launching the Rust engine. Only the preview controls and
+navigation respond to clicks. Changes rebuild automatically. If a build fails,
+the last frame stays visible and the terminal shows the compiler output.
+
 ## Faster local builds
 
 `./scripts/build-macos.sh` and `./scripts/check.sh` run Rust and Swift compilation in parallel, use `ninja` when installed (`brew install ninja`), and cache the compiled `transcribe-cpp` native libraries under `~/Library/Caches/com.pais.handy/transcribe-cpp`. Set `HANDY_NO_TRANSCRIBE_CACHE=1` to bypass that cache.

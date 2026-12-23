@@ -75,6 +75,59 @@ struct MainWindowTests {
         #expect(!LaunchOptions.parse(["HandyUI", "--toggle-transcription"]).headless)
     }
 
+    @Test func retryKeepsThePrivateStreamHandlersAndStopsCleanly() async {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let client = ControlApiClient(discoveryFile: missing)
+        let events = AsyncStream<Bool>.makeStream()
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(3))
+            events.continuation.finish()
+        }
+        defer { timeout.cancel() }
+        await client.start(handlers: .init(
+            onConnected: { events.continuation.yield(true) },
+            onDisconnected: { events.continuation.yield(false) },
+            onEnvelope: { _ in }, onMicLevel: { _ in }, onSettingsChanged: {}
+        ))
+        var iterator = events.stream.makeAsyncIterator()
+        #expect(await iterator.next() == false)
+        await client.retryConnection()
+        #expect(await iterator.next() == false)
+        await client.stop()
+        await client.retryConnection()
+        events.continuation.finish()
+        #expect(await iterator.next() == false)
+        #expect(await iterator.next() == nil)
+    }
+
+    @Test func permissionActionsFollowAuthorizationAndRequestState() {
+        var status = PermissionsStatus(accessibility: false, microphone: "not_determined", onboardingCompleted: false)
+        #expect(SetupPermission.microphone.action(for: nil, requested: false) == nil)
+        #expect(SetupPermission.microphone.action(for: status, requested: false) == .request)
+        #expect(SetupPermission.microphone.action(for: status, requested: true) == .settings)
+        #expect(SetupPermission.accessibility.action(for: status, requested: false) == .request)
+        #expect(SetupPermission.accessibility.action(for: status, requested: true) == .settings)
+        status.onboardingCompleted = true
+        #expect(SetupPermission.accessibility.action(for: status, requested: false) == .settings)
+        for state in ["denied", "restricted"] {
+            status.microphone = state
+            #expect(SetupPermission.microphone.action(for: status, requested: false) == .settings)
+        }
+        status.microphone = "authorized"
+        status.accessibility = true
+        #expect(SetupPermission.microphone.action(for: status, requested: true) == nil)
+        #expect(SetupPermission.accessibility.action(for: status, requested: true) == nil)
+    }
+
+    @Test func modelRatingsUseTheCatalogScaleAndSkipUnknownValues() {
+        #expect(ModelInfo.catalogRating(0.85) == 8.5)
+        #expect(ModelInfo.catalogRating(85) == 8.5)
+        #expect(ModelInfo.catalogRating(1) == 10)
+        #expect(ModelInfo.catalogRating(0) == nil)
+        #expect(ModelInfo.catalogRating(-1) == nil)
+        #expect(ModelInfo.catalogRating(.nan) == nil)
+    }
+
     @Test func discoveryUsesOnlyPrivateIPCForThisChild() throws {
         let path = ControlApiClient.discoveryPath(
             environment: ["HANDY_CONTROL_API_DISCOVERY": "/tmp/public.json"], home: "/Users/example"
@@ -118,7 +171,10 @@ struct MainWindowTests {
         #expect(MainWindowSection.resolve(target: "models") == .models)
         #expect(MainWindowSection.resolve(target: "post-processing") == .postProcessing)
         #expect(MainWindowSection.resolve(target: "automation") == .automation)
-        #expect(MainWindowSection.resolve(target: "voice-canvas") == .voiceMode)
+        for target in ["voice-canvas", "voice_mode", "voice-mode", "voice-studio", "voiceMode"] {
+            #expect(MainWindowSection.resolve(target: target) == .voiceMode)
+        }
+        #expect(MainWindowSection.resolve(target: "appearance") == .appearance)
         #expect(MainWindowSection.resolve(target: "advanced") == .advanced)
         #expect(MainWindowSection.resolve(target: "debug") == .debug)
         #expect(MainWindowSection.resolve(target: "about") == .about)
