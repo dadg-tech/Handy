@@ -9,12 +9,26 @@ case "$configuration" in
   *) echo "usage: $0 [debug|release]" >&2; exit 2 ;;
 esac
 
+if [[ ${HANDY_ENABLE_UPDATES:-0} == 1 ]]; then
+  [[ ${HANDY_SPARKLE_PUBLIC_KEY:-} =~ ^[A-Za-z0-9+/]{43}=$ ]] || {
+    echo "Set HANDY_SPARKLE_PUBLIC_KEY to the Sparkle public EdDSA key" >&2
+    exit 1
+  }
+  [[ $(uname -m) == arm64 && ${HANDY_SIGN_IDENTITY:-} == 'Developer ID Application:'* ]] || {
+    echo "Update builds require Apple Silicon and a Developer ID Application identity" >&2
+    exit 1
+  }
+fi
+
 cargo_target_dir=${CARGO_TARGET_DIR:-backend/target}
 # shellcheck source=scripts/transcribe-cache.sh
 source scripts/transcribe-cache.sh
 handy_configure_build_env "$cargo_target_dir"
 
 swift_build=(swift build --package-path macos-ui -c "$configuration" --product HandyUI)
+if [[ ${HANDY_ENABLE_UPDATES:-0} == 1 ]]; then
+  swift_build+=(-Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+fi
 if [[ $configuration == release ]]; then
   swift_build+=(-Xswiftc -g)
 fi
@@ -99,7 +113,27 @@ timestamp=--timestamp=none
 if [[ $identity == 'Developer ID Application:'* ]]; then
   timestamp=--timestamp
 fi
-sign=(codesign --force --options runtime "$timestamp" --sign "$identity" --entitlements backend/Entitlements.plist)
+sign=(codesign --force --options runtime "$timestamp" --sign "$identity")
+if [[ ${HANDY_ENABLE_UPDATES:-0} == 1 ]]; then
+  plist="$contents/Info.plist"
+  plutil -insert SUFeedURL -string "https://github.com/dadg-tech/Handy/releases/latest/download/appcast.xml" "$plist"
+  plutil -insert SUPublicEDKey -string "$HANDY_SPARKLE_PUBLIC_KEY" "$plist"
+  plutil -insert SUEnableAutomaticChecks -bool YES "$plist"
+  plutil -insert SUAllowsAutomaticUpdates -bool NO "$plist"
+  plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$plist"
+  plutil -insert SURequireSignedFeed -bool YES "$plist"
+  plutil -insert SURequireFeedBundleIdentifier -bool YES "$plist"
+
+  framework="$contents/Frameworks/Sparkle.framework"
+  ditto "$ui_dir/Sparkle.framework" "$framework"
+  helpers="$framework/Versions/B"
+  "${sign[@]}" "$helpers/XPCServices/Installer.xpc"
+  "${sign[@]}" --preserve-metadata=entitlements "$helpers/XPCServices/Downloader.xpc"
+  "${sign[@]}" "$helpers/Autoupdate"
+  "${sign[@]}" "$helpers/Updater.app"
+  "${sign[@]}" "$framework"
+fi
+sign+=(--entitlements backend/Entitlements.plist)
 "${sign[@]}" "$contents/MacOS/handy-engine"
 "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"

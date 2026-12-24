@@ -71,4 +71,12 @@ The editor and transcription hook come from [handy-ru-mlx at 89e52cf](https://gi
 
 ## Distribution
 
-The macOS build workflow uploads an ad-hoc signed ZIP for testing. The manual release workflow requires a base64 Developer ID Application PKCS#12 certificate (`APPLE_CERTIFICATE`), `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `APPLE_ID`, an app-specific `APPLE_ID_PASSWORD`, and `APPLE_TEAM_ID`. It signs the engine before the app, notarizes and staples the bundle, then creates a draft GitHub release using the version in `backend/Cargo.toml`.
+The macOS check workflow compiles the update UI without signing credentials. The manual release workflow requires a base64 Developer ID Application PKCS#12 certificate (`APPLE_CERTIFICATE`), `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `APPLE_ID`, an app-specific `APPLE_ID_PASSWORD`, and `APPLE_TEAM_ID`. It signs the engine before the app, notarizes and staples the bundle, then creates a draft GitHub release using the version in `backend/Cargo.toml`.
+
+### Sparkle updates (Apple Silicon)
+
+1. Once per product, on a trusted Mac, run `HANDY_ENABLE_UPDATES=1 swift package --package-path macos-ui resolve`, then `macos-ui/.build/artifacts/sparkle/Sparkle/bin/generate_keys`. Keep the private key in Keychain and back it up securely. Set the GitHub Actions variable `SPARKLE_PUBLIC_KEY` to the printed public key, and the secret `SPARKLE_PRIVATE_KEY` to the exported private key (see [Sparkle signing](https://sparkle-project.org/documentation/#eddsa-ed25519-signatures)). Never commit the export. Reuse this pair across releases.
+2. Bump the version in `backend/Cargo.toml` and update the lockfile. The manual workflow enables `HANDY_ENABLE_UPDATES=1`, sets `HANDY_SPARKLE_PUBLIC_KEY`, and signs Sparkle's helpers and framework with the app's Developer ID before notarization. Default local builds omit Sparkle to preserve library validation under ad-hoc signing.
+3. Review the draft ZIP and signed `appcast.xml` together. The feed embeds generated release notes and points to the versioned ZIP; editing the GitHub description won't change it. Never edit the signed files. Only a published **Latest** release is served at the app's feed URL; keep both assets on every stable release.
+
+**Mac smoke test:** Install an older update-enabled build in Applications. In About, toggle automatic checks off, reopen Handy and verify the setting persists. Click Update, check the newer version and notes, cancel, then repeat and install. After relaunch verify the new version, existing history and dictation, and that a second check reports no update. Re-enable automatic checks. A draft alone cannot drive this test.

@@ -339,6 +339,7 @@ final class HandyAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        runtime.windowModel.about.startUpdater()
         runtime.mainMenu.install()
         runtime.start()
     }

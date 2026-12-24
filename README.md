@@ -25,6 +25,12 @@ xattr -cr /Applications/Handy.app
 
 Grab the latest archive from [Releases](https://github.com/dadg-tech/Handy/releases), unzip, and move `Handy.app` to `/Applications`.
 
+### Updates
+
+In Sparkle-enabled releases, choose **Handy → About Handy → Update** to check now, read the changes, and confirm installation and relaunch. Handy checks daily by default; turn off automatic checks in About to check manually instead. Checks contact GitHub, not the dictation engine.
+
+Version 0.11.0 has no updater. Install the first update-enabled release from Releases or, once the cask is updated, run `brew update && brew upgrade --cask dadg-tech/tap/handy`. Local builds link to release notes but do not replace themselves.
+
 ### Build from source
 
 See [BUILD.md](BUILD.md).

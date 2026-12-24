@@ -8,6 +8,7 @@ jobs:
   release:
     runs-on: macos-15
     env:
+      HANDY_ENABLE_UPDATES: "1"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -70,6 +71,8 @@ jobs:
           test -n "$identity"
           echo "HANDY_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - run: ./scripts/build-macos.sh
+        env:
+          HANDY_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
       - name: Preserve UI crash symbols
         uses: actions/upload-artifact@v4
         with:
@@ -88,12 +91,38 @@ jobs:
             --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
           xcrun stapler staple "$app"
           spctl --assess --type execute "$app"
-      - name: Create draft release
+      - name: Prepare update and release notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           app=backend/target/release/Handy.app
           version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
-          archive="Handy-$version-$(uname -m).zip"
+          mkdir "$RUNNER_TEMP/updates"
+          archive="$RUNNER_TEMP/updates/Handy-$version-arm64.zip"
           ditto -c -k --keepParent "$app" "$archive"
-          gh release create "v$version" "$archive" --draft --generate-notes --target "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="v$version" -f target_commitish="$GITHUB_SHA" --jq .body > "${archive%.zip}.md"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Sign update archive and feed
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -o pipefail
+          tools=macos-ui/.build/artifacts/sparkle/Sparkle/bin
+          feed="$RUNNER_TEMP/updates/appcast.xml"
+          prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/"
+          printf '%s' "${SPARKLE_PRIVATE_KEY:?Missing Sparkle signing key}" | \
+            "$tools/generate_appcast" --ed-key-file - --embed-release-notes \
+              --download-url-prefix "$prefix" "$RUNNER_TEMP/updates"
+          test "$(xmllint --xpath 'string(//item/enclosure/@url)' "$feed")" = "$prefix${ARCHIVE##*/}"
+          signature=$(xmllint --xpath 'string(//item/enclosure/@*[local-name()="edSignature"])' "$feed")
+          test -n "$signature"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" | "$tools/sign_update" --ed-key-file - --verify "$feed"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" | "$tools/sign_update" --ed-key-file - --verify "$ARCHIVE" "$signature"
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "$ARCHIVE" "$RUNNER_TEMP/updates/appcast.xml" \
+            --draft --notes-file "${ARCHIVE%.zip}.md" --target "$GITHUB_SHA"
