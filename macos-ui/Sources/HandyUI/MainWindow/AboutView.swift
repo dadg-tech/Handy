@@ -1,5 +1,9 @@
 import AppKit
 import SwiftUI
+#if HANDY_UPDATES
+import Combine
+import Sparkle
+#endif
 
 /// Local state for the About section. Kept off SwiftUI `@State` macros so
 /// Command Line Tools builds keep working.
@@ -8,6 +12,19 @@ import SwiftUI
 final class AboutState {
     var version: String?
     var lastError: String?
+    #if HANDY_UPDATES
+    private(set) var updateController: SPUStandardUpdaterController?
+    #endif
+
+    func startUpdater() {
+        #if HANDY_UPDATES
+        guard updateController == nil,
+              Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") != nil else { return }
+        updateController = SPUStandardUpdaterController(
+            startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil
+        )
+        #endif
+    }
 
     func refresh(client: ControlApiClient) async {
         do {
@@ -24,6 +41,8 @@ struct AboutView: View {
     @Bindable var model: MainWindowModel
     let client: ControlApiClient
     @Bindable var state: AboutState
+    @State private var canCheck = false
+    @State private var automaticChecks = false
 
     init(
         model: MainWindowModel,
@@ -54,6 +73,7 @@ struct AboutView: View {
                     .frame(maxWidth: 380)
                     .fixedSize(horizontal: false, vertical: true)
 
+                updateControls
                 runtimeCard
 
                 if let error = state.lastError, !error.isEmpty {
@@ -72,6 +92,39 @@ struct AboutView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
             if state.version == nil { await state.refresh(client: client) }
+        }
+    }
+
+    private var updateControls: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 16) {
+                #if HANDY_UPDATES
+                if let controller = state.updateController {
+                    Button(t("Update")) { controller.checkForUpdates(nil) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canCheck || model.navigationLocked)
+                        .onReceive(controller.updater.publisher(for: \.canCheckForUpdates)) {
+                            canCheck = $0
+                        }
+                }
+                #endif
+                if let url = URL(string: "https://github.com/dadg-tech/Handy/releases/latest") {
+                    Link(t("Release notes"), destination: url)
+                }
+            }
+            #if HANDY_UPDATES
+            if let updater = state.updateController?.updater {
+                Toggle(t("Automatically check for updates"), isOn: $automaticChecks)
+                    .onReceive(updater.publisher(for: \.automaticallyChecksForUpdates)) {
+                        automaticChecks = $0
+                    }
+                    .onChange(of: automaticChecks) { _, enabled in
+                        if updater.automaticallyChecksForUpdates != enabled {
+                            updater.automaticallyChecksForUpdates = enabled
+                        }
+                    }
+            }
+            #endif
         }
     }
 

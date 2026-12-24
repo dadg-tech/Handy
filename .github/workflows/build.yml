@@ -24,6 +24,7 @@ jobs:
   check:
     runs-on: macos-15
     env:
+      HANDY_ENABLE_UPDATES: "1"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
