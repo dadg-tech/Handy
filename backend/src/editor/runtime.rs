@@ -232,6 +232,13 @@ impl EditorRuntime {
         }
     }
 
+    pub async fn process_service_text(&self, text: &str, mode: &str) -> Result<String, String> {
+        let Some(service) = self.service().await else {
+            return Err("native editor is not running".into());
+        };
+        service.process_service_text(text, mode).await
+    }
+
     pub async fn live_preview(&self, text: &str) -> PreviewOutcome {
         let Some(service) = self.service().await else {
             return PreviewOutcome::Empty204;

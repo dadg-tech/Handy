@@ -289,11 +289,38 @@ enum HandyIntentAudioStaging {
     }
 }
 
+private final class HandyIntentLanguageBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: AppLanguage = .en
+
+    func get() -> AppLanguage {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ language: AppLanguage) {
+        lock.lock()
+        value = language
+        lock.unlock()
+    }
+}
+
+private let handyIntentLanguageBox = HandyIntentLanguageBox()
+
 /// Shared bridge so App Intents can reach the live `AppRuntime`.
 @MainActor
 final class HandyIntentBridge {
     static let shared = HandyIntentBridge()
     weak var runtime: AppRuntime?
+
+    nonisolated static var currentLanguage: AppLanguage {
+        handyIntentLanguageBox.get()
+    }
+
+    nonisolated static func updateLanguage(_ language: AppLanguage) {
+        handyIntentLanguageBox.set(language)
+    }
 
     func requireRuntime() throws -> AppRuntime {
         guard let runtime, runtime.hud.connected else { throw HandyIntentError.notConnected }
@@ -440,14 +467,15 @@ struct HandyFocusFilter: SetFocusFilterIntent {
     var pausePostProcessing: Bool?
 
     var displayRepresentation: DisplayRepresentation {
+        let t = L10n(language: HandyIntentBridge.currentLanguage)
         var parts: [String] = []
         if let englishTranslation {
-            parts.append(englishTranslation ? "English Translation On" : "English Translation Off")
+            parts.append(t(englishTranslation ? "English Translation On" : "English Translation Off"))
         }
         if let pausePostProcessing {
-            parts.append(pausePostProcessing ? "Post-Processing Paused" : "Post-Processing Active")
+            parts.append(t(pausePostProcessing ? "Post-Processing Paused" : "Post-Processing Active"))
         }
-        let subtitle = parts.isEmpty ? "No Changes" : parts.joined(separator: " · ")
+        let subtitle = parts.isEmpty ? t("No Changes") : parts.joined(separator: " · ")
         return DisplayRepresentation(
             title: "Handy",
             subtitle: LocalizedStringResource(stringLiteral: subtitle)
@@ -551,6 +579,10 @@ struct HandyAppShortcuts: AppShortcutsProvider {
 final class HandyServicesProvider: NSObject {
     weak var runtime: AppRuntime?
 
+    private var strings: L10n {
+        L10n(language: runtime?.windowModel.appLanguage ?? AppLanguage.resolve(nil))
+    }
+
     private final class ResultBox: @unchecked Sendable {
         private let lock = NSLock()
         private var value: Result<String, Error>?
@@ -599,11 +631,11 @@ final class HandyServicesProvider: NSObject {
         }
         let paths = HandyAudioDrop.filterSupportedAudioPaths(urls)
         guard !paths.isEmpty else {
-            error.pointee = "Select one or more supported audio files." as NSString
+            error.pointee = strings("Select one or more supported audio files.") as NSString
             return
         }
         guard let runtime else {
-            error.pointee = "Handy is not available." as NSString
+            error.pointee = strings("Handy is not available.") as NSString
             return
         }
         runtime.importAudioFiles(paths)
@@ -616,11 +648,11 @@ final class HandyServicesProvider: NSObject {
     ) {
         guard let raw = pboard.string(forType: .string),
               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            error.pointee = "No text was selected." as NSString
+            error.pointee = strings("No text was selected.") as NSString
             return
         }
         guard let runtime else {
-            error.pointee = "Handy is not available." as NSString
+            error.pointee = strings("Handy is not available.") as NSString
             return
         }
         let client = runtime.client
@@ -638,7 +670,7 @@ final class HandyServicesProvider: NSObject {
             done.signal()
         }
         if done.wait(timeout: .now() + 15) == .timedOut {
-            error.pointee = "Handy did not respond in time." as NSString
+            error.pointee = strings("Handy did not respond in time.") as NSString
             return
         }
         switch box.get() {
@@ -646,9 +678,9 @@ final class HandyServicesProvider: NSObject {
             pboard.clearContents()
             pboard.setString(text, forType: .string)
         case .failure(let failure):
-            error.pointee = (failure.localizedDescription as NSString)
+            error.pointee = (strings(MainWindowModel.errorMessage(failure)) as NSString)
         case .none:
-            error.pointee = "Handy could not process the selected text." as NSString
+            error.pointee = strings("Handy could not process the selected text.") as NSString
         }
     }
 }
@@ -667,15 +699,16 @@ final class HandyNotificationManager: NSObject, UNUserNotificationCenterDelegate
         return Bundle.main.bundleURL.pathExtension == "app"
     }
 
-    static func makeCategories() -> [UNNotificationCategory] {
+    static func makeCategories(language: AppLanguage = .en) -> [UNNotificationCategory] {
+        let t = L10n(language: language)
         let approve = UNNotificationAction(
             identifier: approveActionIdentifier,
-            title: "Approve",
+            title: t("Approve"),
             options: []
         )
         let deny = UNNotificationAction(
             identifier: denyActionIdentifier,
-            title: "Deny",
+            title: t("Deny"),
             options: [.destructive]
         )
         let hermes = UNNotificationCategory(
@@ -686,12 +719,12 @@ final class HandyNotificationManager: NSObject, UNUserNotificationCenterDelegate
         )
         let openHistory = UNNotificationAction(
             identifier: openHistoryActionIdentifier,
-            title: "Open History",
+            title: t("Open History"),
             options: [.foreground]
         )
         let copy = UNNotificationAction(
             identifier: copyTranscriptActionIdentifier,
-            title: "Copy",
+            title: t("Copy"),
             options: []
         )
         let transcription = UNNotificationCategory(
@@ -721,13 +754,23 @@ final class HandyNotificationManager: NSObject, UNUserNotificationCenterDelegate
         super.init()
     }
 
+    private var strings: L10n {
+        L10n(language: windowModel?.appLanguage ?? HandyIntentBridge.currentLanguage)
+    }
+
     func install() {
         guard Self.supportsUserNotifications, !installed else { return }
         installed = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.setNotificationCategories(Set(Self.makeCategories()))
+        registerCategories(language: strings.language)
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    func registerCategories(language: AppLanguage) {
+        guard Self.supportsUserNotifications else { return }
+        UNUserNotificationCenter.current()
+            .setNotificationCategories(Set(Self.makeCategories(language: language)))
     }
 
     @discardableResult
@@ -746,8 +789,8 @@ final class HandyNotificationManager: NSObject, UNUserNotificationCenterDelegate
         guard !taskId.isEmpty, claimApprovalNotification(approvalId) else { return }
         guard Self.supportsUserNotifications else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Approval Required"
-        content.body = summary.isEmpty ? "Hermes is waiting for your approval." : summary
+        content.title = strings("Approval Required")
+        content.body = summary.isEmpty ? strings("Hermes is waiting for your approval.") : summary
         content.categoryIdentifier = Self.hermesCategoryIdentifier
         content.userInfo = [
             "task_id": taskId,
@@ -768,7 +811,7 @@ final class HandyNotificationManager: NSObject, UNUserNotificationCenterDelegate
         guard !trimmed.isEmpty, claimTranscriptionNotification(entryId) else { return }
         guard Self.supportsUserNotifications else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Transcription Ready"
+        content.title = strings("Transcription Ready")
         content.body = String(trimmed.prefix(240))
         content.categoryIdentifier = Self.transcriptionCategoryIdentifier
         content.userInfo = [

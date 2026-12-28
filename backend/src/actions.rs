@@ -1139,9 +1139,67 @@ pub(crate) async fn process_text_for_service(
         }
         .to_owned());
     }
+    if settings.native_editor_enabled
+        && settings
+            .active_post_process_provider()
+            .is_some_and(|provider| provider.is_editor_target())
+    {
+        let mode = if translate_override == Some(true) {
+            "en_prompt"
+        } else {
+            "clear"
+        };
+        return process_native_service_text(app, text, mode, &settings).await;
+    }
     match native_mode {
         Some(mode) => process_service_text(&settings, text, app, Some(mode)).await,
         None => process_output(&settings, text, true, None, None, &[], Some(app)).await,
+    }
+}
+
+async fn process_native_service_text(
+    app: &EngineContext,
+    text: &str,
+    mode: &str,
+    settings: &AppSettings,
+) -> ProcessedTranscription {
+    let failed = || ProcessedTranscription {
+        final_text: text.to_owned(),
+        post_processed_text: None,
+        post_process_prompt: None,
+        post_process_failed: true,
+    };
+    let Some(runtime) = crate::editor::runtime::runtime_from_app(app) else {
+        error!("Native editor service processing failed: editor runtime is not available");
+        return failed();
+    };
+    let outcome = tokio::time::timeout(
+        POST_PROCESS_TIMEOUT,
+        runtime.process_service_text(text, mode),
+    )
+    .await;
+    match outcome {
+        Ok(Ok(result)) if !result.trim().is_empty() => ProcessedTranscription {
+            final_text: result.clone(),
+            post_processed_text: Some(result),
+            post_process_prompt: formatting_prompt(settings).map(str::to_owned),
+            post_process_failed: false,
+        },
+        Ok(Ok(_)) => {
+            error!("Native editor service processing returned empty output");
+            failed()
+        }
+        Ok(Err(error)) => {
+            error!("Native editor service processing failed: {error}");
+            failed()
+        }
+        Err(_) => {
+            warn!(
+                "Native editor service processing timed out after {:?}",
+                POST_PROCESS_TIMEOUT
+            );
+            failed()
+        }
     }
 }
 

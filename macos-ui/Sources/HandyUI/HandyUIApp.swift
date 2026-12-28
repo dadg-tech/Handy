@@ -90,6 +90,12 @@ final class AppRuntime {
         )
     }
 
+    private func syncLanguage() {
+        let language = windowModel.appLanguage
+        HandyIntentBridge.updateLanguage(language)
+        notifications.registerCategories(language: language)
+    }
+
     private func updateMenuBar(settings: SettingsPayload?) {
         let enabled = options.showMenuBar(settings: settings)
         guard statusItem == nil || !enabled else { return }
@@ -414,6 +420,7 @@ final class AppRuntime {
         Task { [weak self] in
             guard let self else { return }
             await self.windowModel.refreshSettings(client: self.client)
+            self.syncLanguage()
             if self.windowModel.settings == nil { self.updateMenuBar(settings: nil) }
             if !self.presentedLaunch {
                 self.presentedLaunch = true
@@ -454,9 +461,11 @@ final class AppRuntime {
         windowModel.onSettingsChanged = { [weak self] settings in
             self?.mainMenu.install()
             self?.updateMenuBar(settings: settings)
+            self?.syncLanguage()
         }
         installSignals()
         HandyIntentBridge.shared.runtime = self
+        syncLanguage()
         notifications.install()
         applyStatusAppearance()
         observeStatusAppearance()
