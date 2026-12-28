@@ -138,7 +138,6 @@ final class AppRuntime {
     private func showStatusMenu() {
         guard let button = statusItem?.button else { return }
         popover.performClose(nil)
-        syncLastTranscriptFromRecents()
         let statusMenu = HandyStatusMenu.makeMenu(
             t: hud.appearance.strings,
             state: HandyStatusMenu.State(
@@ -165,15 +164,19 @@ final class AppRuntime {
     }
 
     private var currentLastTranscript: String? {
-        syncLastTranscriptFromRecents()
         if let lastTranscript,
            !lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return lastTranscript
+        }
+        if let recent = menu.history.first?.displayText,
+           !recent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return recent
         }
         return nil
     }
 
     private func syncLastTranscriptFromRecents() {
+        guard lastTranscript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else { return }
         if let recent = menu.history.first?.displayText,
            !recent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lastTranscript = recent
@@ -316,12 +319,6 @@ final class AppRuntime {
         menu.invalidateContext()
         windowModel.connected = true
         windowModel.voice.resync(client: client, visible: windowModel.visibleSection == .voiceMode)
-        let pendingLinks = pendingDeepLinks
-        pendingDeepLinks.removeAll()
-        let pendingImports = pendingAudioImportPaths
-        pendingAudioImportPaths.removeAll()
-        for link in pendingLinks { handle(deepLink: link) }
-        if !pendingImports.isEmpty { importAudioFiles(pendingImports) }
         Task { [weak self] in
             guard let self else { return }
             await self.windowModel.refreshSettings(client: self.client)
@@ -336,8 +333,18 @@ final class AppRuntime {
                     self.mainWindow.open(section: self.windowModel.selectedSection)
                 }
             }
-            if self.menu.fetchesEnabled { await self.menu.refresh(client: self.client) }
-            self.syncLastTranscriptFromRecents()
+            if self.menu.fetchesEnabled {
+                await self.menu.refresh(client: self.client)
+                self.syncLastTranscriptFromRecents()
+            } else if !self.pendingDeepLinks.isEmpty {
+                try? await self.windowModel.loadStatus(client: self.client)
+            }
+            let pendingLinks = self.pendingDeepLinks
+            self.pendingDeepLinks.removeAll()
+            for link in pendingLinks { self.handle(deepLink: link) }
+            let pendingImports = self.pendingAudioImportPaths
+            self.pendingAudioImportPaths.removeAll()
+            if !pendingImports.isEmpty { self.importAudioFiles(pendingImports) }
         }
     }
 
