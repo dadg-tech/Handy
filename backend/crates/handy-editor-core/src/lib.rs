@@ -1918,12 +1918,30 @@ impl EditorService {
         model: &str,
         content: &str,
     ) -> Result<Value, ()> {
+        self.handle_chat_completion_with_mode(received, model, content, None)
+            .await
+    }
+
+    /// Like [`Self::handle_chat_completion`], but optionally forces a specific
+    /// post-process mode for this request without mutating shared runtime state.
+    pub async fn handle_chat_completion_with_mode(
+        self: &Arc<Self>,
+        received: Instant,
+        model: &str,
+        content: &str,
+        mode_override: Option<&str>,
+    ) -> Result<Value, ()> {
         self.preview.begin_final_work();
         self.cancel_preroute();
         self.cancel_bg_prompt(None);
         let mut timings = HashMap::new();
         timings.insert("handoffMs".into(), elapsed_ms(received));
-        let pp_mode = self.resolve_post_process_mode();
+        let pp_mode = match mode_override {
+            Some(mode) if prompts::is_prompt_mode(mode) && !prompts::is_draft_mode(mode) => {
+                mode.to_string()
+            }
+            _ => self.resolve_post_process_mode(),
+        };
         let (_ctx_unused, raw_for_route) = split_handy_context(content);
         let out = self.edit(content, &pp_mode, &mut timings).await;
         let started = Instant::now();
