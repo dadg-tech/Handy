@@ -50,7 +50,7 @@ Rules:
 3. Remove filler words, stutters, repeated hedging (e.g. 'наверное ... наверное', 'ну', 'короче', 'вот это всё'), and exact repetitions. Keep all facts, tone, names, negations, and constraints naturally inline in the translated text.
 4. Preserve exact file paths, branch names, CLI flags/commands, code identifiers, and tool names verbatim.
 5. The draft comes from Russian speech-to-text for a software developer: fix obvious phonetic ASR mishearings of dev/git terms and Russian verb-ending slips (e.g. 'давай подумаю' -> 'Let's think') using context. NEVER replace an ordinary, valid Russian word with a different domain term (for example, translate 'перевод' as 'translation', never 'transcription', and 'распознавание' as 'recognition') unless the Russian word is clearly garbled in context. Preserve numeric comparisons and direction accurately (never invert '200 is too high' into 'lower to 200'), and never replace an unfamiliar product or model name with a different ML term.
-6. If [Window context: ...] or [Workspace terms: ...] lines precede the draft, use them ONLY to disambiguate phonetic ASR mishearings of filenames, symbols, tools, or short follow-ups. NEVER repeat or include context lines in your output.
+6. If [Window context: ...], [Workspace terms: ...], or [Previous English: ...] lines precede the draft, use them ONLY for disambiguation and seamless continuation (tone, pronouns, terminology). NEVER repeat or include context lines or previous English text in your output.
 7. In everyday speech, шёпот or шепот means a whisper and говорить шёпотом means to whisper. Use the proper name Whisper only for an explicit reference to the speech recognition model. For example, translate микрофон не слышит шёпот as the microphone cannot pick up whispers.
 8. Return ONLY the ready prompt without quotes, prefixes, labels, or explanations."#;
 
@@ -298,6 +298,7 @@ fn strip_context_headers(input: &str) -> String {
             let trimmed = line.trim_start();
             !trimmed.starts_with("[Window context:")
                 && !trimmed.starts_with("[Workspace terms:")
+                && !trimmed.starts_with("[Previous English:")
                 && !trimmed.starts_with("[Context:")
         })
         .collect::<Vec<_>>()
@@ -677,6 +678,20 @@ mod tests {
             empty_block.is_empty(),
             "short variant 'пр' and 4-char 'нано' must not match 'просто'/'надо': {empty_block}"
         );
+    }
+
+    #[test]
+    fn en_prompt_describes_previous_english_context_and_hint_filter_ignores_it() {
+        assert!(PROMPT_EN.contains("[Previous English: ...]"));
+        assert!(
+            PROMPT_EN.contains("NEVER repeat or include context lines or previous English text")
+        );
+        let stripped = strip_context_headers(
+            "[Previous English: Logitech MX Master]\n[Window context: Finder]\nПроверь код",
+        );
+        assert!(!stripped.contains("Previous English"));
+        assert!(!stripped.contains("Window context"));
+        assert!(stripped.contains("Проверь код"));
     }
 
     #[test]

@@ -496,6 +496,7 @@ pub(super) struct SpeculativeRewriter {
     cancelled: Arc<AtomicBool>,
     app_handle: EngineContext,
     worker: tokio::task::JoinHandle<()>,
+    sentence_worker: tokio::task::JoinHandle<()>,
 }
 
 impl SpeculativeRewriter {
@@ -505,11 +506,14 @@ impl SpeculativeRewriter {
         normalize: Arc<dyn Fn(String) -> String + Send + Sync>,
     ) -> Self {
         let (snapshots, mut rx) = watch::channel(String::new());
+        let mut sentence_rx = rx.clone();
         let stopped = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_stopped = Arc::clone(&stopped);
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_app = app_handle.clone();
+        let sentence_context = context.clone();
+        let sentence_normalize = Arc::clone(&normalize);
         let worker = crate::runtime::spawn(async move {
             let mut last_sent = String::new();
             let mut pending: Option<String> = None;
@@ -576,7 +580,7 @@ impl SpeculativeRewriter {
                                     let next_text = rx.borrow_and_update().clone();
                                     let next_norm = normalize(next_text.clone()).trim().to_string();
                                     if next_norm != last_sent && !next_norm.is_empty() {
-                                        runtime.cancel_speculative().await;
+                                        runtime.cancel_speculative_rewrite().await;
                                         // The cancelled draft never produced a
                                         // result; allow it to be dispatched again
                                         // if the transcript returns to it.
@@ -601,12 +605,101 @@ impl SpeculativeRewriter {
                 }
             }
         });
+        let sentence_worker = {
+            let sentence_stopped = Arc::clone(&stopped);
+            let sentence_cancelled = Arc::clone(&cancelled);
+            let sentence_app = app_handle.clone();
+            crate::runtime::spawn(async move {
+                let mut last_sentence_prefix = String::new();
+                let mut pending: Option<String> = None;
+                loop {
+                    if sentence_stopped.load(Ordering::Acquire)
+                        || sentence_cancelled.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    let latest = match pending.take() {
+                        Some(text) => text,
+                        None => {
+                            if sentence_rx.changed().await.is_err() {
+                                break;
+                            }
+                            sentence_rx.borrow_and_update().clone()
+                        }
+                    };
+                    if sentence_stopped.load(Ordering::Acquire)
+                        || sentence_cancelled.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    let trimmed = latest.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let normalized = sentence_normalize(trimmed.to_string());
+                    let normalized = normalized.trim().to_string();
+                    let Some(prefix) =
+                        crate::editor::extract_completed_sentence_prefix(&normalized)
+                    else {
+                        continue;
+                    };
+                    if prefix == last_sentence_prefix {
+                        continue;
+                    }
+                    let Some(runtime) = crate::editor::runtime::runtime_from_app(&sentence_app)
+                    else {
+                        continue;
+                    };
+                    let user_message = build_speculative_message(prefix, &sentence_context);
+                    last_sentence_prefix = prefix.to_string();
+                    let prefix_fut = runtime.speculative_sentence_prefix(&user_message);
+                    tokio::pin!(prefix_fut);
+                    loop {
+                        tokio::select! {
+                            _ = &mut prefix_fut => break,
+                            changed = sentence_rx.changed() => {
+                                match changed {
+                                    Ok(()) => {
+                                        if sentence_cancelled.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                        if sentence_stopped.load(Ordering::Acquire) {
+                                            // Release: let the in-flight prefix finish so
+                                            // edit() can coalesce with it.
+                                            continue;
+                                        }
+                                        let next_text = sentence_rx.borrow_and_update().clone();
+                                        let next_norm = sentence_normalize(next_text.clone());
+                                        let next_norm = next_norm.trim();
+                                        let next_prefix = crate::editor::extract_completed_sentence_prefix(next_norm);
+                                        if next_prefix == Some(prefix) {
+                                            continue;
+                                        }
+                                        runtime.cancel_speculative().await;
+                                        last_sentence_prefix.clear();
+                                        pending = Some(next_text);
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        if sentence_stopped.load(Ordering::Acquire) {
+                                            prefix_fut.await;
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
         Self {
             snapshots,
             stopped,
             cancelled,
             app_handle,
             worker,
+            sentence_worker,
         }
     }
 
@@ -635,6 +728,7 @@ impl SpeculativeRewriter {
         self.cancelled.store(true, Ordering::Release);
         self.stopped.store(true, Ordering::Release);
         self.worker.abort();
+        self.sentence_worker.abort();
         let app_handle = self.app_handle.clone();
         crate::runtime::spawn(async move {
             if let Some(runtime) = crate::editor::runtime::runtime_from_app(&app_handle) {

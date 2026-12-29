@@ -258,6 +258,18 @@ impl EditorRuntime {
         }
     }
 
+    pub async fn speculative_sentence_prefix(&self, content: &str) {
+        if let Some(service) = self.service().await {
+            service.speculative_sentence_prefix(content).await;
+        }
+    }
+
+    pub async fn cancel_speculative_rewrite(&self) {
+        if let Some(service) = self.service().await {
+            service.cancel_speculative_rewrite();
+        }
+    }
+
     pub async fn cancel_speculative(&self) {
         if let Some(service) = self.service().await {
             service.cancel_speculative();
