@@ -1139,14 +1139,7 @@ impl EditorService {
         ctx: Option<&str>,
         previous_english: Option<&str>,
     ) -> PromptInputParts {
-        let terms = self
-            .workspace
-            .get()
-            .iter()
-            .take(36)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let terms = filter_workspace_terms(&self.workspace.get(), text, ctx).join(", ");
         let previous = previous_english
             .map(str::trim)
             .filter(|previous| !previous.is_empty())
@@ -2725,6 +2718,250 @@ fn unix_seconds() -> u64 {
         .unwrap_or_default()
 }
 
+const MAX_WORKSPACE_TERMS: usize = 12;
+
+fn transliterate_cyrillic(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() * 2);
+    for ch in token.chars() {
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        match lower {
+            'а' => out.push('a'),
+            'б' => out.push('b'),
+            'в' => out.push('v'),
+            'г' => out.push('g'),
+            'д' => out.push('d'),
+            'е' | 'ё' | 'э' => out.push('e'),
+            'ж' => out.push_str("zh"),
+            'з' => out.push('z'),
+            'и' => out.push('i'),
+            'й' => out.push('y'),
+            'к' => out.push('k'),
+            'л' => out.push('l'),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'о' => out.push('o'),
+            'п' => out.push('p'),
+            'р' => out.push('r'),
+            'с' => out.push('s'),
+            'т' => out.push('t'),
+            'у' => out.push('u'),
+            'ф' => out.push('f'),
+            'х' => out.push('h'),
+            'ц' => out.push_str("ts"),
+            'ч' => out.push_str("ch"),
+            'ш' => out.push_str("sh"),
+            'щ' => out.push_str("shch"),
+            'ъ' | 'ь' => {}
+            'ы' => out.push('y'),
+            'ю' => out.push_str("yu"),
+            'я' => out.push_str("ya"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(start, _)| {
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .map(|ch| !ch.is_alphanumeric())
+            .unwrap_or(true);
+        let after_ok = haystack[start + needle.len()..]
+            .chars()
+            .next()
+            .map(|ch| !ch.is_alphanumeric())
+            .unwrap_or(true);
+        before_ok && after_ok
+    })
+}
+
+fn workspace_token_matches(term_token: &[char], draft_token: &[char]) -> bool {
+    if term_token.len() < 4 {
+        return term_token == draft_token;
+    }
+    if term_token == draft_token {
+        return true;
+    }
+    let shares_prefix = draft_token.len() >= 4 && term_token[..4] == draft_token[..4];
+    if shares_prefix {
+        return true;
+    }
+    let max_dist = if term_token.len() <= 6 { 1 } else { 2 };
+    prompts::bounded_levenshtein(term_token, draft_token, max_dist)
+}
+
+fn window_title_from_context(ctx: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ctx) {
+        let mut parts: Vec<&str> = Vec::new();
+        for key in ["window", "window_title", "app"] {
+            if let Some(value) = map.get(key).and_then(Value::as_str) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() && !parts.contains(&trimmed) {
+                    parts.push(trimmed);
+                }
+            }
+        }
+        return parts.join(" ");
+    }
+    ctx.to_string()
+}
+
+fn is_file_extension_segment(token: &str) -> bool {
+    matches!(
+        token,
+        "ts" | "tsx"
+            | "js"
+            | "jsx"
+            | "rs"
+            | "py"
+            | "go"
+            | "md"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "swift"
+            | "css"
+            | "html"
+            | "sql"
+            | "sh"
+            | "c"
+            | "h"
+            | "m"
+            | "mm"
+            | "rb"
+            | "java"
+            | "kt"
+            | "cs"
+            | "php"
+            | "txt"
+            | "xml"
+            | "vue"
+            | "svelte"
+            | "lock"
+    )
+}
+
+fn filter_workspace_terms(terms: &[String], text: &str, ctx: Option<&str>) -> Vec<String> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack = prompts::strip_context_headers(text).to_lowercase();
+    if let Some(ctx) = ctx {
+        let title = window_title_from_context(ctx);
+        if !title.trim().is_empty() {
+            haystack.push('\n');
+            haystack.push_str(&title.to_lowercase());
+        }
+    }
+    if haystack.trim().is_empty() {
+        return Vec::new();
+    }
+    let draft_tokens = prompts::tokenize_words(&haystack);
+    let draft_chars: Vec<Vec<char>> = draft_tokens
+        .iter()
+        .map(|token| token.chars().collect())
+        .collect();
+    let draft_translit: Vec<String> = draft_tokens
+        .iter()
+        .map(|token| transliterate_cyrillic(token))
+        .collect();
+    let translit_variants: Vec<Vec<Vec<char>>> = draft_tokens
+        .iter()
+        .map(|token| {
+            let translit = transliterate_cyrillic(token);
+            let mut variants = Vec::new();
+            if translit != *token {
+                if token.ends_with('и') && translit.ends_with('i') {
+                    let stem = &translit[..translit.len() - 1];
+                    variants.push(format!("{stem}y").chars().collect());
+                }
+                variants.push(translit.chars().collect());
+            }
+            variants
+        })
+        .collect();
+    let mut pair_chars: Vec<Vec<char>> = Vec::new();
+    for index in 0..draft_chars.len().saturating_sub(1) {
+        let raw = format!("{}{}", draft_tokens[index], draft_tokens[index + 1]);
+        pair_chars.push(raw.chars().collect());
+        let translit = format!("{}{}", draft_translit[index], draft_translit[index + 1]);
+        if translit != raw {
+            pair_chars.push(translit.chars().collect());
+        }
+    }
+    let mut exact = Vec::new();
+    let mut fuzzy = Vec::new();
+    for term in terms {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        let term_tokens = prompts::tokenize_words(&lower);
+        let skip_trailing_extension = term_tokens.len() >= 2
+            && term_tokens
+                .last()
+                .map(|token| is_file_extension_segment(token))
+                .unwrap_or(false);
+        let match_tokens = if skip_trailing_extension {
+            &term_tokens[..term_tokens.len() - 1]
+        } else {
+            &term_tokens[..]
+        };
+        let mut is_exact = contains_word_phrase(&haystack, &lower);
+        let mut is_fuzzy = false;
+        if !is_exact {
+            'terms: for term_token in match_tokens {
+                let term_chars: Vec<char> = term_token.chars().collect();
+                for (index, draft_token_chars) in draft_chars.iter().enumerate() {
+                    if draft_tokens[index] == *term_token
+                        || translit_variants[index]
+                            .iter()
+                            .any(|translit| translit == &term_chars)
+                    {
+                        is_exact = true;
+                        break 'terms;
+                    }
+                    if workspace_token_matches(&term_chars, draft_token_chars)
+                        || translit_variants[index]
+                            .iter()
+                            .any(|translit| workspace_token_matches(&term_chars, translit))
+                    {
+                        is_fuzzy = true;
+                    }
+                }
+                if term_tokens.len() == 1 {
+                    for pair in &pair_chars {
+                        if pair == &term_chars {
+                            is_exact = true;
+                            break 'terms;
+                        }
+                        if workspace_token_matches(&term_chars, pair) {
+                            is_fuzzy = true;
+                        }
+                    }
+                }
+            }
+        }
+        if is_exact {
+            exact.push(trimmed.to_string());
+        } else if is_fuzzy {
+            fuzzy.push(trimmed.to_string());
+        }
+    }
+    exact
+        .into_iter()
+        .chain(fuzzy)
+        .take(MAX_WORKSPACE_TERMS)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2748,7 +2985,7 @@ mod tests {
             "Check the server logs"
         );
 
-        let draft = "Открой настройки проекта";
+        let draft = "Открой настройки проекта в Хэнди";
         service.workspace.set(&["Handy".into()]);
         let window = r#"{"window_title":"Editor"}"#;
         let (prompt, _, _) = service.build_en_prompt_input_with_secrets(draft, Some(window));
@@ -2762,6 +2999,66 @@ mod tests {
         assert_eq!(
             prompt,
             format!("[Window context: {history}]\n[Workspace terms: Handy]\n{draft}")
+        );
+    }
+
+    #[test]
+    fn workspace_terms_rank_exact_matches_and_ignore_standalone_extensions() {
+        let mut terms = vec!["api.ts".to_string()];
+        terms.extend((0..15).map(|index| format!("file{index}.ts")));
+        let selected = filter_workspace_terms(&terms, "Проверь api.ts", None);
+        assert_eq!(selected, vec!["api.ts".to_string()]);
+    }
+
+    #[test]
+    fn workspace_terms_use_only_window_fields_from_json_context() {
+        let ctx = serde_json::json!({
+            "window": "T3 Code",
+            "clipboard": "SecretWorkspaceTerm",
+            "visible_text": "SecretWorkspaceTerm"
+        })
+        .to_string();
+        let terms = vec![
+            "Handy".to_string(),
+            "SecretWorkspaceTerm".to_string(),
+            "T3 Code".to_string(),
+        ];
+        let selected = filter_workspace_terms(&terms, "Открой Handy", Some(&ctx));
+        assert!(selected.contains(&"Handy".to_string()));
+        assert!(selected.contains(&"T3 Code".to_string()));
+        assert!(!selected.contains(&"SecretWorkspaceTerm".to_string()));
+    }
+
+    #[test]
+    fn workspace_terms_match_adjacent_transliterated_token_pairs() {
+        let selected = filter_workspace_terms(&["GitHub".to_string()], "Гит Хаб", None);
+        assert_eq!(selected, vec!["GitHub".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn english_prompt_filters_workspace_terms_by_relevance() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = EditorService::new(
+            EditorConfig::default(),
+            EditorPaths::from_app_data(dir.path()),
+            SecretStore::memory(),
+        );
+        service
+            .workspace
+            .set(&["Handy".into(), "Swift".into(), "Rust".into()]);
+
+        let draft = "Проверь свифт и раст в хэнди";
+        let (prompt, _, _) = service.build_en_prompt_input_with_secrets(draft, None);
+        assert!(
+            prompt.contains("[Workspace terms: Handy, Swift, Rust]"),
+            "expected transliterated workspace terms in {prompt}"
+        );
+
+        let conversational = "Привет, как дела сегодня?";
+        let (prompt, _, _) = service.build_en_prompt_input_with_secrets(conversational, None);
+        assert!(
+            !prompt.contains("[Workspace terms:"),
+            "irrelevant conversational draft must omit workspace terms: {prompt}"
         );
     }
 

@@ -43,16 +43,9 @@ pub const PROMPT_EXPERT: &str = r#"Преврати голосовой черн�
 Ограничения: ... (только если есть в черновике)
 Результат: ..."#;
 
-pub const PROMPT_EN: &str = r#"Translate the Russian voice draft into a natural, accurate, complete prompt for an AI assistant in English. Output MUST be in English — never reply in Russian.
-Rules:
-1. Translate every sentence, detail, and nuance in full. Do NOT simplify, dumb down, summarize, shorten, or omit anything.
-2. Do NOT answer the question, do NOT execute the task, and do NOT add requirements, restrictions, or extra sections that were not in the draft.
-3. Remove filler words, stutters, repeated hedging (e.g. 'наверное ... наверное', 'ну', 'короче', 'вот это всё'), and exact repetitions. Keep all facts, tone, names, negations, and constraints naturally inline in the translated text.
-4. Preserve exact file paths, branch names, CLI flags/commands, code identifiers, and tool names verbatim.
-5. The draft comes from Russian speech-to-text for a software developer: fix obvious phonetic ASR mishearings of dev/git terms and Russian verb-ending slips (e.g. 'давай подумаю' -> 'Let's think') using context. NEVER replace an ordinary, valid Russian word with a different domain term (for example, translate 'перевод' as 'translation', never 'transcription', and 'распознавание' as 'recognition') unless the Russian word is clearly garbled in context. Preserve numeric comparisons and direction accurately (never invert '200 is too high' into 'lower to 200'), and never replace an unfamiliar product or model name with a different ML term.
-6. If [Window context: ...], [Workspace terms: ...], or [Previous English: ...] lines precede the draft, use them ONLY for disambiguation and seamless continuation (tone, pronouns, terminology). NEVER repeat or include context lines or previous English text in your output.
-7. In everyday speech, шёпот or шепот means a whisper and говорить шёпотом means to whisper. Use the proper name Whisper only for an explicit reference to the speech recognition model. For example, translate микрофон не слышит шёпот as the microphone cannot pick up whispers.
-8. Return ONLY the ready prompt without quotes, prefixes, labels, or explanations."#;
+pub const PROMPT_EN: &str = r#"Translate Russian voice draft into natural, accurate, complete English prompt. English only. Translate every sentence/detail fully; do not summarize, omit, answer, execute, or add unstated requirements or sections. Strip fillers, stutters, repeated hedging, and exact repetitions; keep facts, tone, names, negations, numeric comparisons/direction. Keep paths, branches, CLI flags/commands, identifiers, tool/model names verbatim. Fix dev/git ASR slips from context; never swap Russian words for domain terms ('перевод'=translation not 'transcription'; 'распознавание'=recognition) or product/model names. Use [Window context: ...], [Workspace terms: ...], [Previous English: ...] only to disambiguate/continue; NEVER repeat or output them or prior English. Return ONLY the translation (no quotes/labels)."#;
+
+pub const WHISPER_DISAMBIGUATION_RULE: &str = "\nIn everyday speech, шёпот/шепот means whisper (говорить шёпотом = to whisper); use 'Whisper' only for the speech recognition model.";
 
 pub const PROMPT_EN_LIVE: &str = r#"Translate the Russian live dictation fragment into natural English. Output ONLY the English translation of the Russian fragment — no quotes, labels, or explanations. If Previous English context is given, continue seamlessly from it without repeating it. Preserve technical terms, paths, code identifiers, and negations verbatim. Do not answer or execute the text."#;
 
@@ -291,7 +284,7 @@ pub fn load_hints_block(path: Option<&Path>) -> String {
     format_hints_entries(&parts)
 }
 
-fn strip_context_headers(input: &str) -> String {
+pub(crate) fn strip_context_headers(input: &str) -> String {
     input
         .lines()
         .filter(|line| {
@@ -305,14 +298,14 @@ fn strip_context_headers(input: &str) -> String {
         .join("\n")
 }
 
-fn tokenize_words(text: &str) -> Vec<String> {
+pub(crate) fn tokenize_words(text: &str) -> Vec<String> {
     text.split(|ch: char| !ch.is_alphanumeric() && ch != '-')
         .filter(|token| !token.is_empty())
         .map(str::to_lowercase)
         .collect()
 }
 
-fn bounded_levenshtein(a: &[char], b: &[char], max_dist: usize) -> bool {
+pub(crate) fn bounded_levenshtein(a: &[char], b: &[char], max_dist: usize) -> bool {
     if a.len().abs_diff(b.len()) > max_dist {
         return false;
     }
@@ -519,13 +512,28 @@ pub fn clean_output(text: &str) -> String {
     result
 }
 
+fn draft_mentions_whisper(text: &str) -> bool {
+    let draft = strip_context_headers(text).to_lowercase();
+    draft.contains("шёпот")
+        || draft.contains("шепот")
+        || draft.contains("шепт")
+        || draft.contains("шепч")
+}
+
+fn apply_en_prompt_whisper_rule(mode: &str, text: &str, mut system: String) -> String {
+    if mode == "en_prompt" && draft_mentions_whisper(text) {
+        system.push_str(WHISPER_DISAMBIGUATION_RULE);
+    }
+    system
+}
+
 pub fn build_messages(
     mode: &str,
     text: &str,
     fewshots_enabled: bool,
     hints_block: &str,
 ) -> Option<Vec<ChatMessage>> {
-    let system = system_prompt(mode, hints_block)?;
+    let system = apply_en_prompt_whisper_rule(mode, text, system_prompt(mode, hints_block)?);
     let mut messages = vec![ChatMessage::new("system", system)];
     if fewshots_enabled {
         for (user, assistant) in fewshots(mode) {
@@ -543,7 +551,7 @@ pub fn build_messages(
 }
 
 pub fn build_cli_prompt(mode: &str, text: &str, hints_block: &str) -> Option<String> {
-    let system = system_prompt(mode, hints_block)?;
+    let system = apply_en_prompt_whisper_rule(mode, text, system_prompt(mode, hints_block)?);
     let examples = fewshots(mode)
         .iter()
         .map(|(user, assistant)| format!("{user}\n-> {assistant}"))
@@ -596,15 +604,44 @@ mod tests {
         let draft = "Микрофон не слышит шёпот, когда я использую Whisper";
         let messages = build_messages("en_prompt", draft, false, "").unwrap();
         let system = &messages[0].content;
-        assert!(system.contains("шёпот"));
-        assert!(system.contains("a whisper"));
-        assert!(system.contains("proper name Whisper"));
+        assert!(system.contains("шёпот/шепот"));
+        assert!(system.contains("means whisper"));
+        assert!(system.contains("use 'Whisper' only for the speech recognition model"));
         assert!(messages.last().unwrap().content.contains(draft));
         let cli = build_cli_prompt("en_prompt", draft, "").unwrap();
-        assert!(cli.contains("a whisper"));
+        assert!(cli.contains("means whisper"));
         assert!(messages.len() == 2);
         let with_fewshots = build_messages("clear", draft, true, "").unwrap();
         assert!(with_fewshots.len() > 2);
+    }
+
+    #[test]
+    fn whisper_disambiguation_rule_is_conditional_on_draft() {
+        assert!(!PROMPT_EN.contains("Whisper"));
+        for draft in [
+            "Проверь шёпот в микрофоне",
+            "Проверь шепот в микрофоне",
+            "он шепчет в микрофон",
+        ] {
+            let messages = build_messages("en_prompt", draft, false, "").unwrap();
+            assert!(
+                messages[0].content.contains(WHISPER_DISAMBIGUATION_RULE),
+                "expected whisper rule for {draft}"
+            );
+        }
+        let normal = build_messages("en_prompt", "Проверь логи сервера", false, "").unwrap();
+        assert!(!normal[0].content.contains("Whisper"));
+        let header_only = build_messages(
+            "en_prompt",
+            "[Window context: шёпот]\nПроверь логи сервера",
+            false,
+            "",
+        )
+        .unwrap();
+        assert!(
+            !header_only[0].content.contains(WHISPER_DISAMBIGUATION_RULE),
+            "context headers must not trigger the whisper rule"
+        );
     }
 
     #[test]
@@ -624,8 +661,13 @@ mod tests {
                     "unexpected {forbidden:?} in PROMPT_EN"
                 );
             }
-            assert!(prompt.contains("naturally inline"));
-            assert!(prompt.contains("extra sections"));
+            assert!(prompt.contains(
+                "do not summarize, omit, answer, execute, or add unstated requirements or sections"
+            ));
+            assert!(
+                prompt.contains("Strip fillers, stutters, repeated hedging, and exact repetitions")
+            );
+            assert!(prompt.contains("keep facts, tone, names, negations"));
         }
     }
 
@@ -682,10 +724,10 @@ mod tests {
 
     #[test]
     fn en_prompt_describes_previous_english_context_and_hint_filter_ignores_it() {
+        assert!(PROMPT_EN.contains("[Window context: ...]"));
+        assert!(PROMPT_EN.contains("[Workspace terms: ...]"));
         assert!(PROMPT_EN.contains("[Previous English: ...]"));
-        assert!(
-            PROMPT_EN.contains("NEVER repeat or include context lines or previous English text")
-        );
+        assert!(PROMPT_EN.contains("NEVER repeat or output them or prior English"));
         let stripped = strip_context_headers(
             "[Previous English: Logitech MX Master]\n[Window context: Finder]\nПроверь код",
         );
@@ -716,14 +758,14 @@ mod tests {
 
     #[test]
     fn en_prompt_guards_against_over_correcting_valid_russian_words() {
-        assert!(PROMPT_EN.contains("translation"));
-        assert!(PROMPT_EN.contains("never 'transcription'"));
+        assert!(PROMPT_EN.contains("'перевод'=translation not 'transcription'"));
+        assert!(PROMPT_EN.contains("'распознавание'=recognition"));
     }
 
     #[test]
     fn en_prompt_preserves_numeric_comparisons_and_brand_names() {
-        assert!(PROMPT_EN.contains("Preserve numeric comparisons and direction accurately"));
-        assert!(PROMPT_EN.contains("never replace an unfamiliar product or model name"));
+        assert!(PROMPT_EN.contains("numeric comparisons/direction"));
+        assert!(PROMPT_EN.contains("or product/model names"));
     }
 
     #[test]
