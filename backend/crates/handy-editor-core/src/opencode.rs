@@ -64,6 +64,18 @@ pub struct TranslateOutcome {
     pub cancelled: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RewriteOutput {
+    pub text: String,
+    pub finish_reason: Option<String>,
+}
+
+impl RewriteOutput {
+    pub fn truncated(&self) -> bool {
+        self.finish_reason.as_deref() == Some("length")
+    }
+}
+
 pub trait LlmBackend: Send + Sync {
     fn is_enabled(&self, mode: &str) -> bool;
     fn is_translate_enabled(&self) -> bool;
@@ -77,6 +89,21 @@ pub trait LlmBackend: Send + Sync {
         mode: &'a str,
         cancel: Option<CancellationToken>,
     ) -> BoxFuture<'a, Result<String, BackendError>>;
+
+    fn rewrite_with_meta<'a>(
+        &'a self,
+        text: &'a str,
+        mode: &'a str,
+        cancel: Option<CancellationToken>,
+    ) -> BoxFuture<'a, Result<RewriteOutput, BackendError>> {
+        Box::pin(async move {
+            let text = self.rewrite(text, mode, cancel).await?;
+            Ok(RewriteOutput {
+                text,
+                finish_reason: None,
+            })
+        })
+    }
 
     fn rewrite_stream<'a>(
         &'a self,
@@ -260,9 +287,9 @@ pub struct OpenCodeBackend {
 }
 
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
-const WARM_COOLDOWN: Duration = Duration::from_secs(30);
+const WARM_COOLDOWN: Duration = Duration::from_secs(15);
 const WARM_TIMEOUT: Duration = Duration::from_secs(5);
-const REWRITE_TTFT_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+const REWRITE_TTFT_RETRY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 struct BackendStatus {
@@ -271,10 +298,17 @@ struct BackendStatus {
     last_warm_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone)]
+struct Completion {
+    text: String,
+    finish_reason: Option<String>,
+}
+
 impl OpenCodeBackend {
     pub fn new(config: OpenCodeConfig) -> Self {
         let client = reqwest::Client::builder()
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(15))
             .http2_keep_alive_interval(Duration::from_secs(20))
             .http2_keep_alive_timeout(Duration::from_secs(10))
@@ -417,6 +451,19 @@ impl OpenCodeBackend {
         temperature: f64,
         timeout: Option<f64>,
     ) -> Option<String> {
+        self.call_messages_result(messages, max_tokens, cancel, temperature, timeout)
+            .await
+            .map(|completion| completion.text)
+    }
+
+    async fn call_messages_result(
+        &self,
+        messages: Vec<ChatMessage>,
+        max_tokens: u32,
+        cancel: Option<&CancellationToken>,
+        temperature: f64,
+        timeout: Option<f64>,
+    ) -> Option<Completion> {
         self.set_last_error(None);
         self.set_finish_reason(None);
         let config = self.config_snapshot();
@@ -504,20 +551,20 @@ impl OpenCodeBackend {
                         self.set_last_error(Some("empty_choices".into()));
                         return None;
                     };
-                    self.set_finish_reason(
-                        choice
-                            .get("finish_reason")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    );
-                    return Some(
-                        choice
+                    let finish_reason = choice
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.set_finish_reason(finish_reason.clone());
+                    return Some(Completion {
+                        text: choice
                             .get("message")
                             .and_then(|message| message.get("content"))
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string(),
-                    );
+                        finish_reason,
+                    });
                 }
                 Err(error) => {
                     self.set_last_error(Some(format!("transport: {error}")));
@@ -539,6 +586,27 @@ impl OpenCodeBackend {
         timeout: Option<f64>,
         ttft_timeout: Duration,
     ) -> Option<String> {
+        self.call_messages_streaming_with_ttft_result(
+            messages,
+            max_tokens,
+            cancel,
+            temperature,
+            timeout,
+            ttft_timeout,
+        )
+        .await
+        .map(|completion| completion.text)
+    }
+
+    async fn call_messages_streaming_with_ttft_result(
+        &self,
+        messages: Vec<ChatMessage>,
+        max_tokens: u32,
+        cancel: Option<&CancellationToken>,
+        temperature: f64,
+        timeout: Option<f64>,
+        ttft_timeout: Duration,
+    ) -> Option<Completion> {
         self.set_last_error(None);
         self.set_finish_reason(None);
         let config = self.config_snapshot();
@@ -564,6 +632,7 @@ impl OpenCodeBackend {
         let total_deadline = Instant::now() + total_timeout;
 
         for attempt in 0..2 {
+            let mut finish_reason: Option<String> = None;
             if cancel.is_some_and(CancellationToken::is_set) {
                 self.set_last_error(Some("cancelled".into()));
                 return None;
@@ -627,12 +696,12 @@ impl OpenCodeBackend {
                 self.set_last_error(Some(reason));
                 // Compatibility fallback: JSON-only endpoints that reject `stream: true`
                 // with 400/422 fall back to a non-streaming request within the remaining budget.
-                if attempt == 0 && (status == 400 || status == 422) {
+                if status == 400 || status == 422 {
                     let fallback_remaining =
                         total_deadline.saturating_duration_since(Instant::now());
                     if !fallback_remaining.is_zero() {
                         return self
-                            .call_messages(
+                            .call_messages_result(
                                 messages,
                                 max_tokens,
                                 cancel,
@@ -682,20 +751,20 @@ impl OpenCodeBackend {
                     self.set_last_error(Some("empty_choices".into()));
                     return None;
                 };
-                self.set_finish_reason(
-                    choice
-                        .get("finish_reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                );
-                return Some(
-                    choice
+                let reason = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.set_finish_reason(reason.clone());
+                return Some(Completion {
+                    text: choice
                         .get("message")
                         .and_then(|message| message.get("content"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                );
+                    finish_reason: reason,
+                });
             }
 
             let mut stream = response.bytes_stream();
@@ -794,6 +863,7 @@ impl OpenCodeBackend {
                     }
                     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                         self.set_finish_reason(Some(reason.to_string()));
+                        finish_reason = Some(reason.to_string());
                         completed = true;
                     }
                 }
@@ -807,7 +877,10 @@ impl OpenCodeBackend {
                 continue;
             }
             if saw_content && completed {
-                return Some(content);
+                return Some(Completion {
+                    text: content,
+                    finish_reason,
+                });
             }
             if saw_content && !completed {
                 self.set_last_error(Some("incomplete_stream".into()));
@@ -1215,6 +1288,19 @@ impl LlmBackend for OpenCodeBackend {
         cancel: Option<CancellationToken>,
     ) -> BoxFuture<'a, Result<String, BackendError>> {
         Box::pin(async move {
+            self.rewrite_with_meta(text, mode, cancel)
+                .await
+                .map(|output| output.text)
+        })
+    }
+
+    fn rewrite_with_meta<'a>(
+        &'a self,
+        text: &'a str,
+        mode: &'a str,
+        cancel: Option<CancellationToken>,
+    ) -> BoxFuture<'a, Result<RewriteOutput, BackendError>> {
+        Box::pin(async move {
             let text = text.trim();
             if text.is_empty()
                 || text.chars().count() > 2500
@@ -1222,7 +1308,7 @@ impl LlmBackend for OpenCodeBackend {
                 || !prompts::is_prompt_mode(mode)
                 || !self.is_enabled(mode)
             {
-                return Ok(String::new());
+                return Ok(RewriteOutput::default());
             }
             let base_max = prompts::max_tokens(mode);
             let max_tokens = if mode == "en_prompt" {
@@ -1231,10 +1317,10 @@ impl LlmBackend for OpenCodeBackend {
                 base_max
             };
             let Some(messages) = self.messages_for(mode, text) else {
-                return Ok(String::new());
+                return Ok(RewriteOutput::default());
             };
             match self
-                .call_messages_streaming_with_ttft(
+                .call_messages_streaming_with_ttft_result(
                     messages,
                     max_tokens,
                     cancel.as_ref(),
@@ -1244,7 +1330,13 @@ impl LlmBackend for OpenCodeBackend {
                 )
                 .await
             {
-                Some(raw) => Ok(prompts::clean_output(&raw)),
+                Some(completion) => {
+                    self.set_finish_reason(completion.finish_reason.clone());
+                    Ok(RewriteOutput {
+                        text: prompts::clean_output(&completion.text),
+                        finish_reason: completion.finish_reason,
+                    })
+                }
                 None => {
                     if cancel.as_ref().is_some_and(CancellationToken::is_set) {
                         Err(BackendError::Cancelled)
@@ -1856,6 +1948,78 @@ mod tests {
             "retry should complete quickly after TTFT stall, took {:?}",
             started.elapsed()
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rewrite_falls_back_to_json_after_second_attempt_rejects_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_server = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempt = attempts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 65536];
+                    let _ = socket.read(&mut buffer).await;
+                    match attempt {
+                        0 => {
+                            // Stall the first streaming attempt so attempt 1 runs.
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        1 => {
+                            let response = "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = socket.write_all(response.as_bytes()).await;
+                        }
+                        _ => {
+                            let payload = json!({
+                                "choices": [{
+                                    "message": {"content": "Fallback content"},
+                                    "finish_reason": "stop"
+                                }]
+                            })
+                            .to_string();
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = socket.write_all(response.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = OpenCodeConfig {
+            api_key: Some("synthetic-test-key".into()),
+            base_url: format!("http://{address}/v1"),
+            prompt_backend: "opencode".into(),
+            timeout: 4.0,
+            modes: vec!["clear".into()],
+            ..Default::default()
+        };
+        let backend = OpenCodeBackend::new(cfg);
+        let messages = vec![
+            ChatMessage::new("system", "Test"),
+            ChatMessage::new("user", "Test"),
+        ];
+        let result = backend
+            .call_messages_streaming_with_ttft(
+                messages,
+                64,
+                None,
+                0.1,
+                Some(4.0),
+                Duration::from_millis(150),
+            )
+            .await;
+        assert_eq!(result.as_deref(), Some("Fallback content"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
         server.abort();
     }
 

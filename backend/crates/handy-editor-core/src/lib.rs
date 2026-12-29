@@ -229,6 +229,144 @@ struct BgState {
 
 const SPECULATIVE_TTL: Duration = Duration::from_secs(30);
 
+/// Normalizes draft text for speculative-key matching by trimming leading and
+/// trailing horizontal whitespace and stripping at most one trailing `,` or
+/// sentence `.`. Case, internal whitespace, newlines, `?`, `!`, and ellipses
+/// (`...`) stay verbatim because they can change the rewrite.
+fn normalize_speculative_text(text: &str) -> String {
+    let trimmed = text.trim_matches(|ch| ch == ' ' || ch == '\t');
+    let stripped = if let Some(rest) = trimmed.strip_suffix(',') {
+        rest
+    } else if let Some(rest) = trimmed.strip_suffix('.') {
+        if rest.ends_with('.') {
+            trimmed
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    };
+    stripped.to_string()
+}
+
+/// Returns the longest prefix ending at a clear sentence boundary (`.`/`!`/`?`)
+/// followed by whitespace and at least two words of subsequent speech.
+///
+/// Guards against splitting inside ellipses, decimals/versions, or filenames:
+/// the boundary must not be part of `..`, the sentence's last token must not
+/// contain `/` or `://`, and a `.` boundary requires an alphabetic character
+/// before it plus an uppercase start of the next word (`!`/`?` need no case
+/// check). At least three words must precede the boundary so tiny interjections
+/// are never dispatched alone.
+pub fn extract_completed_sentence_prefix(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut best: Option<&str> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let boundary_end = idx + ch.len_utf8();
+        let Some(next) = trimmed[boundary_end..].chars().next() else {
+            continue;
+        };
+        if !next.is_whitespace() {
+            continue;
+        }
+        if ch == '.'
+            && (trimmed[..idx].chars().next_back() == Some('.')
+                || next == '.'
+                || trimmed[..idx].chars().next_back() == Some('\u{2026}')
+                || next == '\u{2026}')
+        {
+            continue;
+        }
+        let prefix = &trimmed[..boundary_end];
+        if prefix.split_whitespace().count() < 3 {
+            continue;
+        }
+        let last_token = prefix.split_whitespace().last().unwrap_or("");
+        if last_token.contains('/') || last_token.contains("://") {
+            continue;
+        }
+        if ch == '.' && is_abbreviation_token(last_token) {
+            continue;
+        }
+        let rest = trimmed[boundary_end..].trim_start();
+        if rest.split_whitespace().count() < 2 {
+            continue;
+        }
+        if ch == '.' {
+            let before_is_alpha = trimmed[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphabetic);
+            let next_word_starts_upper = rest
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.chars().find(|c| c.is_alphabetic()))
+                .is_some_and(char::is_uppercase);
+            if !before_is_alpha || !next_word_starts_upper {
+                continue;
+            }
+        }
+        best = Some(prefix);
+    }
+    best
+}
+
+const SENTENCE_ABBREVIATIONS: &[&str] = &[
+    "проф", "доц", "акад", "им", "ул", "г", "д", "кв", "стр", "рис", "табл", "т", "п", "см", "др",
+    "пр", "mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "eg", "ie", "fig", "no",
+];
+
+fn is_abbreviation_token(last_token: &str) -> bool {
+    let token = last_token.strip_suffix('.').unwrap_or(last_token);
+    let token = token
+        .trim_matches(|ch: char| !ch.is_alphanumeric())
+        .to_lowercase();
+    let key = token.replace('.', "");
+    !key.is_empty() && SENTENCE_ABBREVIATIONS.contains(&key.as_str())
+}
+
+fn combine_translations(prefix: &str, tail: &str, cmd_prefix: &str) -> String {
+    let prefix = prefix.trim();
+    let mut tail = tail.trim();
+    if !cmd_prefix.is_empty() {
+        if let Some(rest) = tail.strip_prefix(cmd_prefix) {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                tail = rest.trim_start();
+            }
+        }
+    }
+    if prefix.is_empty() {
+        return tail.to_string();
+    }
+    if tail.is_empty() {
+        return prefix.to_string();
+    }
+    if tail.starts_with(prefix) {
+        return tail.to_string();
+    }
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    let start = words.len().saturating_sub(25);
+    if start > 0 {
+        let clipped = words[start..].join(" ");
+        if let Some(rest) = tail.strip_prefix(&clipped) {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let rest = rest.trim();
+                if rest.is_empty() {
+                    return prefix.to_string();
+                }
+                return format!("{prefix} {rest}");
+            }
+        }
+    }
+    format!("{prefix} {tail}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpeculativeKey {
     pp_mode: String,
@@ -242,6 +380,7 @@ struct SpeculativeResult {
     final_out: String,
     raw_out: String,
     cacheable: bool,
+    source_text: String,
 }
 
 enum SpeculativeState {
@@ -264,11 +403,65 @@ enum SpeculativeLookup {
     Miss,
 }
 
+const INCREMENTAL_PREFIX_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncrementalPrefixKey {
+    cmd_prefix: String,
+    prefix_text: String,
+    ctx: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct IncrementalPrefixResult {
+    english: String,
+    cacheable: bool,
+}
+
+enum IncrementalPrefixState {
+    InFlight {
+        id: u64,
+        key: IncrementalPrefixKey,
+        cancel: CancellationToken,
+        rx: tokio::sync::watch::Receiver<Option<Option<IncrementalPrefixResult>>>,
+    },
+    Ready {
+        key: IncrementalPrefixKey,
+        result: IncrementalPrefixResult,
+        created: Instant,
+    },
+}
+
+fn incremental_prefix_should_keep(
+    state: Option<&IncrementalPrefixState>,
+    cmd_prefix: &str,
+    ctx: Option<&str>,
+    prefix_text: &str,
+) -> bool {
+    match state {
+        Some(IncrementalPrefixState::Ready { key, created, .. })
+            if created.elapsed() < INCREMENTAL_PREFIX_TTL =>
+        {
+            key.cmd_prefix == cmd_prefix
+                && key.ctx.as_deref() == ctx
+                && key.prefix_text.len() > prefix_text.len()
+        }
+        Some(IncrementalPrefixState::InFlight { key, .. }) => {
+            key.cmd_prefix == cmd_prefix
+                && key.ctx.as_deref() == ctx
+                && key.prefix_text.len() > prefix_text.len()
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PromptResponse {
     Text(String),
     NotFound,
 }
+
+type PromptInputParts = (String, Vec<(String, String)>, Vec<(String, String)>);
 
 pub struct EditorService {
     config: RwLock<EditorConfig>,
@@ -301,6 +494,9 @@ pub struct EditorService {
     bg: Mutex<BgState>,
     speculative: Mutex<Option<SpeculativeState>>,
     speculative_seq: AtomicU64,
+    incremental_prefix: Mutex<Option<IncrementalPrefixState>>,
+    incremental_seq: AtomicU64,
+    incremental_epoch: AtomicU64,
     preroute_timer: AtomicU64,
 }
 
@@ -412,6 +608,9 @@ impl EditorService {
             }),
             speculative: Mutex::new(None),
             speculative_seq: AtomicU64::new(0),
+            incremental_prefix: Mutex::new(None),
+            incremental_seq: AtomicU64::new(0),
+            incremental_epoch: AtomicU64::new(0),
             preroute_timer: AtomicU64::new(0),
         };
         Ok(service)
@@ -930,17 +1129,28 @@ impl EditorService {
         &self,
         text: &str,
         ctx: Option<&str>,
-    ) -> (String, Vec<(String, String)>, Vec<(String, String)>) {
-        let terms = self
-            .workspace
-            .get()
-            .iter()
-            .take(36)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ([text, ctx, terms], placeholders) =
-            self.redact_remote_fields([text, ctx.unwrap_or(""), &terms]);
+    ) -> PromptInputParts {
+        self.build_en_prompt_input_with_prev(text, ctx, None)
+    }
+
+    fn build_en_prompt_input_with_prev(
+        &self,
+        text: &str,
+        ctx: Option<&str>,
+        previous_english: Option<&str>,
+    ) -> PromptInputParts {
+        let terms = filter_workspace_terms(&self.workspace.get(), text, ctx).join(", ");
+        let previous = previous_english
+            .map(str::trim)
+            .filter(|previous| !previous.is_empty())
+            .unwrap_or("");
+        let ([text, ctx, terms, previous_redacted], placeholders) =
+            self.redact_remote_fields([text, ctx.unwrap_or(""), &terms, previous]);
+        let previous_tail = {
+            let words: Vec<&str> = previous_redacted.split_whitespace().collect();
+            let start = words.len().saturating_sub(25);
+            words[start..].join(" ")
+        };
         let draft_placeholders: Vec<_> = placeholders
             .iter()
             .filter(|(placeholder, _)| text.contains(placeholder))
@@ -953,6 +1163,9 @@ impl EditorService {
         }
         if !terms.is_empty() {
             lines.push(format!("[Workspace terms: {terms}]"));
+        }
+        if !previous_tail.is_empty() {
+            lines.push(format!("[Previous English: {previous_tail}]"));
         }
         let prompt = if lines.is_empty() {
             text
@@ -1063,7 +1276,9 @@ impl EditorService {
         }
     }
 
-    pub fn cancel_speculative(&self) {
+    /// Cancel only the full-transcript speculative rewrite, leaving any
+    /// incremental sentence-prefix translation alive.
+    pub fn cancel_speculative_rewrite(&self) {
         let mut guard = self
             .speculative
             .lock()
@@ -1071,6 +1286,22 @@ impl EditorService {
         if let Some(SpeculativeState::InFlight { cancel, .. }) = guard.take() {
             cancel.cancel();
         }
+    }
+
+    fn clear_incremental_prefix(&self) {
+        self.incremental_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self
+            .incremental_prefix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(IncrementalPrefixState::InFlight { cancel, .. }) = guard.take() {
+            cancel.cancel();
+        }
+    }
+
+    pub fn cancel_speculative(&self) {
+        self.cancel_speculative_rewrite();
+        self.clear_incremental_prefix();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1084,15 +1315,43 @@ impl EditorService {
         allow_fallback: bool,
         cancel: Option<CancellationToken>,
     ) -> Option<SpeculativeResult> {
+        self.rewrite_uncached_with_prev(
+            s,
+            pp_mode,
+            ctx,
+            cmd_prefix,
+            write_edit_cache,
+            allow_fallback,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rewrite_uncached_with_prev(
+        &self,
+        s: &str,
+        pp_mode: &str,
+        ctx: Option<&str>,
+        cmd_prefix: &str,
+        write_edit_cache: bool,
+        allow_fallback: bool,
+        cancel: Option<CancellationToken>,
+        previous_english: Option<&str>,
+    ) -> Option<SpeculativeResult> {
         let config = self.config();
         if cancel.as_ref().is_some_and(CancellationToken::is_set) {
             return None;
         }
         let opencode_active =
             config.post_process_backend() == "opencode" && self.backend.is_enabled(pp_mode);
+        if !opencode_active && !allow_fallback {
+            return None;
+        }
         if opencode_active {
             let (ocp_input, placeholders, draft_required) = if pp_mode == "en_prompt" {
-                self.build_en_prompt_input_with_secrets(s, ctx)
+                self.build_en_prompt_input_with_prev(s, ctx, previous_english)
             } else {
                 let ([remote_s, remote_ctx_owned], placeholders) =
                     self.redact_remote_fields([s, ctx.unwrap_or("")]);
@@ -1115,10 +1374,12 @@ impl EditorService {
             };
             match self
                 .backend
-                .rewrite(&ocp_input, pp_mode, cancel.clone())
+                .rewrite_with_meta(&ocp_input, pp_mode, cancel.clone())
                 .await
             {
-                Ok(out) if !out.is_empty() => {
+                Ok(output) if !output.text.is_empty() => {
+                    let cacheable = !output.truncated();
+                    let out = output.text;
                     if cancel.as_ref().is_some_and(CancellationToken::is_set) {
                         return None;
                     }
@@ -1130,8 +1391,6 @@ impl EditorService {
                         } else {
                             out.clone()
                         };
-                        let cacheable =
-                            self.backend.last_finish_reason().as_deref() != Some("length");
                         if write_edit_cache && cacheable {
                             self.edit_cache.put(pp_mode, s, &out);
                         }
@@ -1139,6 +1398,7 @@ impl EditorService {
                             final_out,
                             raw_out: out,
                             cacheable,
+                            source_text: s.to_string(),
                         });
                     }
                 }
@@ -1161,6 +1421,7 @@ impl EditorService {
                 final_out,
                 raw_out: s.to_string(),
                 cacheable: false,
+                source_text: s.to_string(),
             });
         }
         let _permit = self.acquire_model_permit().await;
@@ -1185,7 +1446,258 @@ impl EditorService {
             final_out,
             raw_out: res,
             cacheable: false,
+            source_text: s.to_string(),
         })
+    }
+
+    async fn take_or_subscribe_incremental_prefix(
+        &self,
+        cmd_prefix: &str,
+        ctx: Option<&str>,
+        s: &str,
+    ) -> Option<(String, IncrementalPrefixResult)> {
+        let mut subscription = None;
+        {
+            let mut guard = self
+                .incremental_prefix
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matches = |key: &IncrementalPrefixKey| -> bool {
+                key.cmd_prefix == cmd_prefix
+                    && key.ctx.as_deref() == ctx
+                    && key.prefix_text.len() < s.len()
+                    && s.starts_with(&key.prefix_text)
+                    && s[key.prefix_text.len()..].starts_with(char::is_whitespace)
+                    && !s[key.prefix_text.len()..].trim().is_empty()
+            };
+            let ready = match guard.as_ref() {
+                Some(IncrementalPrefixState::Ready {
+                    key,
+                    created,
+                    result,
+                }) if created.elapsed() < INCREMENTAL_PREFIX_TTL && matches(key) => {
+                    Some((key.prefix_text.clone(), result.clone()))
+                }
+                _ => None,
+            };
+            if let Some((prefix_text, result)) = ready {
+                guard.take();
+                return Some((prefix_text, result));
+            }
+            match guard.as_ref() {
+                Some(IncrementalPrefixState::InFlight { key, rx, .. }) if matches(key) => {
+                    subscription = Some((key.prefix_text.clone(), rx.clone(), key.clone()));
+                }
+                _ => {
+                    if let Some(IncrementalPrefixState::InFlight { cancel, .. }) = guard.take() {
+                        cancel.cancel();
+                    }
+                }
+            }
+        }
+        let (prefix_text, mut rx, subscribed_key) = subscription?;
+        let outcome = loop {
+            let outcome = rx.borrow_and_update().clone();
+            if let Some(outcome) = outcome {
+                break outcome;
+            }
+            if rx.changed().await.is_err() {
+                break None;
+            }
+        };
+        {
+            let mut guard = self
+                .incremental_prefix
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let still_subscribed = match guard.as_ref() {
+                Some(IncrementalPrefixState::Ready { key, .. })
+                | Some(IncrementalPrefixState::InFlight { key, .. }) => *key == subscribed_key,
+                None => false,
+            };
+            if still_subscribed {
+                if let Some(IncrementalPrefixState::InFlight { cancel, .. }) = guard.take() {
+                    cancel.cancel();
+                } else {
+                    let _ = guard.take();
+                }
+            }
+        }
+        outcome.map(|result| (prefix_text, result))
+    }
+
+    /// Translate a completed sentence prefix mid-recording so the final tail
+    /// only needs a continuation call on release.
+    pub async fn speculative_sentence_prefix(&self, raw_prefix: &str) {
+        if self.resolve_post_process_mode() != "en_prompt" {
+            return;
+        }
+        let epoch = self.incremental_epoch.load(Ordering::SeqCst);
+        let (ctx, s) = split_handy_context(raw_prefix);
+        let (mut s, _hits) = self.apply_personal(&s);
+        let config = self.config();
+        let mut cmd_prefix = String::new();
+        if config.direct_slash_commands() {
+            let (route, rest) = route::detect_direct_pstack(&s);
+            if !route.is_empty() {
+                cmd_prefix = format!("/{route}");
+                s = rest;
+            }
+        }
+        if s.trim().is_empty()
+            || s.chars().count() > 1800
+            || s.contains("<|")
+            || s.contains("```")
+            || !has_cyrillic(&s)
+        {
+            return;
+        }
+        let key = IncrementalPrefixKey {
+            cmd_prefix: cmd_prefix.clone(),
+            prefix_text: s.clone(),
+            ctx: ctx.clone(),
+        };
+        {
+            let guard = self
+                .incremental_prefix
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if incremental_prefix_should_keep(guard.as_ref(), &cmd_prefix, ctx.as_deref(), &s) {
+                return;
+            }
+            match guard.as_ref() {
+                Some(IncrementalPrefixState::Ready {
+                    key: current,
+                    created,
+                    ..
+                }) if *current == key && created.elapsed() < INCREMENTAL_PREFIX_TTL => return,
+                Some(IncrementalPrefixState::InFlight { key: current, .. }) if *current == key => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let previous = {
+            let guard = self
+                .incremental_prefix
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_ref() {
+                Some(IncrementalPrefixState::Ready {
+                    key: current,
+                    result,
+                    created,
+                }) if created.elapsed() < INCREMENTAL_PREFIX_TTL
+                    && current.cmd_prefix == cmd_prefix
+                    && current.ctx == ctx
+                    && current.prefix_text.len() < s.len()
+                    && s.starts_with(&current.prefix_text)
+                    && s[current.prefix_text.len()..].starts_with(char::is_whitespace)
+                    && !s[current.prefix_text.len()..].trim().is_empty() =>
+                {
+                    Some((current.prefix_text.clone(), result.clone()))
+                }
+                _ => None,
+            }
+        };
+        let id = self.incremental_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        {
+            let mut guard = self
+                .incremental_prefix
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if incremental_prefix_should_keep(guard.as_ref(), &cmd_prefix, ctx.as_deref(), &s) {
+                return;
+            }
+            match guard.as_ref() {
+                Some(IncrementalPrefixState::Ready {
+                    key: current,
+                    created,
+                    ..
+                }) if *current == key && created.elapsed() < INCREMENTAL_PREFIX_TTL => return,
+                Some(IncrementalPrefixState::InFlight { key: current, .. }) if *current == key => {
+                    return;
+                }
+                _ => {}
+            }
+            if let Some(IncrementalPrefixState::InFlight {
+                cancel: previous_cancel,
+                ..
+            }) = guard.take()
+            {
+                previous_cancel.cancel();
+            }
+            *guard = Some(IncrementalPrefixState::InFlight {
+                id,
+                key: key.clone(),
+                cancel: cancel.clone(),
+                rx,
+            });
+        }
+        let translated = if let Some((previous_text, previous_result)) = previous {
+            let delta = s[previous_text.len()..].trim();
+            self.rewrite_uncached_with_prev(
+                delta,
+                "en_prompt",
+                ctx.as_deref(),
+                "",
+                false,
+                false,
+                Some(cancel.clone()),
+                Some(&previous_result.english),
+            )
+            .await
+            .map(|tail| IncrementalPrefixResult {
+                english: combine_translations(&previous_result.english, &tail.raw_out, &cmd_prefix),
+                cacheable: previous_result.cacheable && tail.cacheable,
+            })
+        } else {
+            self.rewrite_uncached_with_prev(
+                &s,
+                "en_prompt",
+                ctx.as_deref(),
+                "",
+                false,
+                false,
+                Some(cancel.clone()),
+                None,
+            )
+            .await
+            .map(|result| IncrementalPrefixResult {
+                english: result.raw_out,
+                cacheable: result.cacheable,
+            })
+        };
+        let cancelled = cancel.is_set();
+        let epoch_changed = self.incremental_epoch.load(Ordering::SeqCst) != epoch;
+        let published = if cancelled || epoch_changed {
+            None
+        } else {
+            translated.filter(|result| result.cacheable)
+        };
+        {
+            let mut guard = self
+                .incremental_prefix
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let still_current = self.incremental_epoch.load(Ordering::SeqCst) == epoch
+                && matches!(
+                    guard.as_ref(),
+                    Some(IncrementalPrefixState::InFlight { id: current, .. }) if *current == id
+                );
+            if still_current {
+                *guard = published
+                    .clone()
+                    .map(|result| IncrementalPrefixState::Ready {
+                        key,
+                        result,
+                        created: Instant::now(),
+                    });
+            }
+        }
+        let _ = tx.send(Some(published));
     }
 
     /// Run a speculative final rewrite for a partial transcript paused mid-recording
@@ -1231,7 +1743,7 @@ impl EditorService {
         let key = SpeculativeKey {
             pp_mode: pp_mode.clone(),
             cmd_prefix: cmd_prefix.clone(),
-            text: s.clone(),
+            text: normalize_speculative_text(&s),
             ctx: ctx.clone(),
         };
         let id = self.speculative_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1351,7 +1863,7 @@ impl EditorService {
         let spec_key = SpeculativeKey {
             pp_mode: pp_mode.to_string(),
             cmd_prefix: cmd_prefix.clone(),
-            text: s.clone(),
+            text: normalize_speculative_text(&s),
             ctx: ctx.clone(),
         };
         let speculative_hit = match self.take_or_subscribe_speculative(&spec_key) {
@@ -1367,7 +1879,9 @@ impl EditorService {
             SpeculativeLookup::Miss => None,
         };
         if let Some(spec) = speculative_hit {
-            if use_cache && spec.cacheable {
+            // Only persist when the speculative rewrite saw this exact draft:
+            // normalized keys can still differ in case, spacing, or punctuation.
+            if use_cache && spec.cacheable && spec.source_text == s {
                 self.edit_cache.put(pp_mode, &s, &spec.raw_out);
             }
             if pp_mode == "en_prompt" {
@@ -1390,6 +1904,53 @@ impl EditorService {
                     self.notify_original_async(&s);
                 }
                 return final_out;
+            }
+        }
+        if pp_mode == "en_prompt" {
+            if let Some((prefix_text, prefix_result)) = self
+                .take_or_subscribe_incremental_prefix(&cmd_prefix, ctx.as_deref(), &s)
+                .await
+            {
+                if prefix_result.cacheable {
+                    let tail = s[prefix_text.len()..].trim();
+                    if !tail.is_empty() {
+                        if let Some(tail_result) = self
+                            .rewrite_uncached_with_prev(
+                                tail,
+                                pp_mode,
+                                ctx.as_deref(),
+                                "",
+                                false,
+                                false,
+                                None,
+                                Some(&prefix_result.english),
+                            )
+                            .await
+                        {
+                            if tail_result.cacheable {
+                                let combined_raw = combine_translations(
+                                    &prefix_result.english,
+                                    &tail_result.raw_out,
+                                    &cmd_prefix,
+                                );
+                                let final_out = if cmd_prefix.is_empty()
+                                    || combined_raw.starts_with(&cmd_prefix)
+                                {
+                                    combined_raw.clone()
+                                } else {
+                                    format!("{cmd_prefix} {combined_raw}")
+                                };
+                                if use_cache {
+                                    self.edit_cache.put(pp_mode, &s, &combined_raw);
+                                }
+                                timings.insert("translationMs".into(), elapsed_ms(started));
+                                self.originals.put(&final_out, &s);
+                                self.notify_original_async(&s);
+                                return final_out;
+                            }
+                        }
+                    }
+                }
             }
         }
         let final_out = self
@@ -2157,6 +2718,250 @@ fn unix_seconds() -> u64 {
         .unwrap_or_default()
 }
 
+const MAX_WORKSPACE_TERMS: usize = 12;
+
+fn transliterate_cyrillic(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() * 2);
+    for ch in token.chars() {
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        match lower {
+            'а' => out.push('a'),
+            'б' => out.push('b'),
+            'в' => out.push('v'),
+            'г' => out.push('g'),
+            'д' => out.push('d'),
+            'е' | 'ё' | 'э' => out.push('e'),
+            'ж' => out.push_str("zh"),
+            'з' => out.push('z'),
+            'и' => out.push('i'),
+            'й' => out.push('y'),
+            'к' => out.push('k'),
+            'л' => out.push('l'),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'о' => out.push('o'),
+            'п' => out.push('p'),
+            'р' => out.push('r'),
+            'с' => out.push('s'),
+            'т' => out.push('t'),
+            'у' => out.push('u'),
+            'ф' => out.push('f'),
+            'х' => out.push('h'),
+            'ц' => out.push_str("ts"),
+            'ч' => out.push_str("ch"),
+            'ш' => out.push_str("sh"),
+            'щ' => out.push_str("shch"),
+            'ъ' | 'ь' => {}
+            'ы' => out.push('y'),
+            'ю' => out.push_str("yu"),
+            'я' => out.push_str("ya"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(start, _)| {
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .map(|ch| !ch.is_alphanumeric())
+            .unwrap_or(true);
+        let after_ok = haystack[start + needle.len()..]
+            .chars()
+            .next()
+            .map(|ch| !ch.is_alphanumeric())
+            .unwrap_or(true);
+        before_ok && after_ok
+    })
+}
+
+fn workspace_token_matches(term_token: &[char], draft_token: &[char]) -> bool {
+    if term_token.len() < 4 {
+        return term_token == draft_token;
+    }
+    if term_token == draft_token {
+        return true;
+    }
+    let shares_prefix = draft_token.len() >= 4 && term_token[..4] == draft_token[..4];
+    if shares_prefix {
+        return true;
+    }
+    let max_dist = if term_token.len() <= 6 { 1 } else { 2 };
+    prompts::bounded_levenshtein(term_token, draft_token, max_dist)
+}
+
+fn window_title_from_context(ctx: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ctx) {
+        let mut parts: Vec<&str> = Vec::new();
+        for key in ["window", "window_title", "app"] {
+            if let Some(value) = map.get(key).and_then(Value::as_str) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() && !parts.contains(&trimmed) {
+                    parts.push(trimmed);
+                }
+            }
+        }
+        return parts.join(" ");
+    }
+    ctx.to_string()
+}
+
+fn is_file_extension_segment(token: &str) -> bool {
+    matches!(
+        token,
+        "ts" | "tsx"
+            | "js"
+            | "jsx"
+            | "rs"
+            | "py"
+            | "go"
+            | "md"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "swift"
+            | "css"
+            | "html"
+            | "sql"
+            | "sh"
+            | "c"
+            | "h"
+            | "m"
+            | "mm"
+            | "rb"
+            | "java"
+            | "kt"
+            | "cs"
+            | "php"
+            | "txt"
+            | "xml"
+            | "vue"
+            | "svelte"
+            | "lock"
+    )
+}
+
+fn filter_workspace_terms(terms: &[String], text: &str, ctx: Option<&str>) -> Vec<String> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack = prompts::strip_context_headers(text).to_lowercase();
+    if let Some(ctx) = ctx {
+        let title = window_title_from_context(ctx);
+        if !title.trim().is_empty() {
+            haystack.push('\n');
+            haystack.push_str(&title.to_lowercase());
+        }
+    }
+    if haystack.trim().is_empty() {
+        return Vec::new();
+    }
+    let draft_tokens = prompts::tokenize_words(&haystack);
+    let draft_chars: Vec<Vec<char>> = draft_tokens
+        .iter()
+        .map(|token| token.chars().collect())
+        .collect();
+    let draft_translit: Vec<String> = draft_tokens
+        .iter()
+        .map(|token| transliterate_cyrillic(token))
+        .collect();
+    let translit_variants: Vec<Vec<Vec<char>>> = draft_tokens
+        .iter()
+        .map(|token| {
+            let translit = transliterate_cyrillic(token);
+            let mut variants = Vec::new();
+            if translit != *token {
+                if token.ends_with('и') && translit.ends_with('i') {
+                    let stem = &translit[..translit.len() - 1];
+                    variants.push(format!("{stem}y").chars().collect());
+                }
+                variants.push(translit.chars().collect());
+            }
+            variants
+        })
+        .collect();
+    let mut pair_chars: Vec<Vec<char>> = Vec::new();
+    for index in 0..draft_chars.len().saturating_sub(1) {
+        let raw = format!("{}{}", draft_tokens[index], draft_tokens[index + 1]);
+        pair_chars.push(raw.chars().collect());
+        let translit = format!("{}{}", draft_translit[index], draft_translit[index + 1]);
+        if translit != raw {
+            pair_chars.push(translit.chars().collect());
+        }
+    }
+    let mut exact = Vec::new();
+    let mut fuzzy = Vec::new();
+    for term in terms {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        let term_tokens = prompts::tokenize_words(&lower);
+        let skip_trailing_extension = term_tokens.len() >= 2
+            && term_tokens
+                .last()
+                .map(|token| is_file_extension_segment(token))
+                .unwrap_or(false);
+        let match_tokens = if skip_trailing_extension {
+            &term_tokens[..term_tokens.len() - 1]
+        } else {
+            &term_tokens[..]
+        };
+        let mut is_exact = contains_word_phrase(&haystack, &lower);
+        let mut is_fuzzy = false;
+        if !is_exact {
+            'terms: for term_token in match_tokens {
+                let term_chars: Vec<char> = term_token.chars().collect();
+                for (index, draft_token_chars) in draft_chars.iter().enumerate() {
+                    if draft_tokens[index] == *term_token
+                        || translit_variants[index]
+                            .iter()
+                            .any(|translit| translit == &term_chars)
+                    {
+                        is_exact = true;
+                        break 'terms;
+                    }
+                    if workspace_token_matches(&term_chars, draft_token_chars)
+                        || translit_variants[index]
+                            .iter()
+                            .any(|translit| workspace_token_matches(&term_chars, translit))
+                    {
+                        is_fuzzy = true;
+                    }
+                }
+                if term_tokens.len() == 1 {
+                    for pair in &pair_chars {
+                        if pair == &term_chars {
+                            is_exact = true;
+                            break 'terms;
+                        }
+                        if workspace_token_matches(&term_chars, pair) {
+                            is_fuzzy = true;
+                        }
+                    }
+                }
+            }
+        }
+        if is_exact {
+            exact.push(trimmed.to_string());
+        } else if is_fuzzy {
+            fuzzy.push(trimmed.to_string());
+        }
+    }
+    exact
+        .into_iter()
+        .chain(fuzzy)
+        .take(MAX_WORKSPACE_TERMS)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2180,7 +2985,7 @@ mod tests {
             "Check the server logs"
         );
 
-        let draft = "Открой настройки проекта";
+        let draft = "Открой настройки проекта в Хэнди";
         service.workspace.set(&["Handy".into()]);
         let window = r#"{"window_title":"Editor"}"#;
         let (prompt, _, _) = service.build_en_prompt_input_with_secrets(draft, Some(window));
@@ -2194,6 +2999,66 @@ mod tests {
         assert_eq!(
             prompt,
             format!("[Window context: {history}]\n[Workspace terms: Handy]\n{draft}")
+        );
+    }
+
+    #[test]
+    fn workspace_terms_rank_exact_matches_and_ignore_standalone_extensions() {
+        let mut terms = vec!["api.ts".to_string()];
+        terms.extend((0..15).map(|index| format!("file{index}.ts")));
+        let selected = filter_workspace_terms(&terms, "Проверь api.ts", None);
+        assert_eq!(selected, vec!["api.ts".to_string()]);
+    }
+
+    #[test]
+    fn workspace_terms_use_only_window_fields_from_json_context() {
+        let ctx = serde_json::json!({
+            "window": "T3 Code",
+            "clipboard": "SecretWorkspaceTerm",
+            "visible_text": "SecretWorkspaceTerm"
+        })
+        .to_string();
+        let terms = vec![
+            "Handy".to_string(),
+            "SecretWorkspaceTerm".to_string(),
+            "T3 Code".to_string(),
+        ];
+        let selected = filter_workspace_terms(&terms, "Открой Handy", Some(&ctx));
+        assert!(selected.contains(&"Handy".to_string()));
+        assert!(selected.contains(&"T3 Code".to_string()));
+        assert!(!selected.contains(&"SecretWorkspaceTerm".to_string()));
+    }
+
+    #[test]
+    fn workspace_terms_match_adjacent_transliterated_token_pairs() {
+        let selected = filter_workspace_terms(&["GitHub".to_string()], "Гит Хаб", None);
+        assert_eq!(selected, vec!["GitHub".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn english_prompt_filters_workspace_terms_by_relevance() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = EditorService::new(
+            EditorConfig::default(),
+            EditorPaths::from_app_data(dir.path()),
+            SecretStore::memory(),
+        );
+        service
+            .workspace
+            .set(&["Handy".into(), "Swift".into(), "Rust".into()]);
+
+        let draft = "Проверь свифт и раст в хэнди";
+        let (prompt, _, _) = service.build_en_prompt_input_with_secrets(draft, None);
+        assert!(
+            prompt.contains("[Workspace terms: Handy, Swift, Rust]"),
+            "expected transliterated workspace terms in {prompt}"
+        );
+
+        let conversational = "Привет, как дела сегодня?";
+        let (prompt, _, _) = service.build_en_prompt_input_with_secrets(conversational, None);
+        assert!(
+            !prompt.contains("[Workspace terms:"),
+            "irrelevant conversational draft must omit workspace terms: {prompt}"
         );
     }
 
@@ -2414,6 +3279,143 @@ mod tests {
         assert_eq!(backend.calls(), 2);
     }
 
+    struct ScriptedBackend {
+        inputs: Mutex<Vec<String>>,
+        replies: Mutex<std::collections::VecDeque<String>>,
+        calls: std::sync::atomic::AtomicUsize,
+        fail_at: Option<usize>,
+        finish_reason: Option<String>,
+    }
+
+    impl ScriptedBackend {
+        fn new(replies: &[&str]) -> Self {
+            Self {
+                inputs: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.iter().map(|reply| reply.to_string()).collect()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_at: None,
+                finish_reason: None,
+            }
+        }
+
+        fn failing_at(replies: &[&str], fail_at: usize) -> Self {
+            Self {
+                fail_at: Some(fail_at),
+                ..Self::new(replies)
+            }
+        }
+
+        fn truncated(replies: &[&str]) -> Self {
+            Self {
+                finish_reason: Some("length".into()),
+                ..Self::new(replies)
+            }
+        }
+
+        fn inputs(&self) -> Vec<String> {
+            self.inputs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl LlmBackend for ScriptedBackend {
+        fn is_enabled(&self, _mode: &str) -> bool {
+            true
+        }
+
+        fn is_translate_enabled(&self) -> bool {
+            true
+        }
+
+        fn last_http_error(&self) -> Option<String> {
+            None
+        }
+
+        fn last_finish_reason(&self) -> Option<String> {
+            Some("stop".into())
+        }
+
+        fn rewrite<'a>(
+            &'a self,
+            text: &'a str,
+            _mode: &'a str,
+            _cancel: Option<CancellationToken>,
+        ) -> opencode::BoxFuture<'a, Result<String, opencode::BackendError>> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inputs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(text.to_string());
+                if self.fail_at == Some(call) {
+                    return Err(opencode::BackendError::Http("scripted failure".into()));
+                }
+                Ok(self
+                    .replies
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop_front()
+                    .unwrap_or_else(|| text.to_string()))
+            })
+        }
+
+        fn rewrite_with_meta<'a>(
+            &'a self,
+            text: &'a str,
+            mode: &'a str,
+            cancel: Option<CancellationToken>,
+        ) -> opencode::BoxFuture<'a, Result<opencode::RewriteOutput, opencode::BackendError>>
+        {
+            Box::pin(async move {
+                let text = self.rewrite(text, mode, cancel).await?;
+                Ok(opencode::RewriteOutput {
+                    text,
+                    finish_reason: self.finish_reason.clone(),
+                })
+            })
+        }
+
+        fn rewrite_stream<'a>(
+            &'a self,
+            _text: &'a str,
+            _mode: &'a str,
+            _cancel: Option<CancellationToken>,
+            _on_delta: &'a mut (dyn FnMut(&str) -> bool + Send),
+        ) -> opencode::BoxFuture<'a, opencode::StreamOutcome> {
+            Box::pin(async { opencode::StreamOutcome::default() })
+        }
+
+        fn translate_stream<'a>(
+            &'a self,
+            _text: &'a str,
+            _cancel: Option<CancellationToken>,
+            _on_delta: &'a mut (dyn FnMut(&str) -> bool + Send),
+        ) -> opencode::BoxFuture<'a, opencode::TranslateOutcome> {
+            Box::pin(async { opencode::TranslateOutcome::default() })
+        }
+
+        fn translate_preview<'a>(
+            &'a self,
+            _text: &'a str,
+            _context_en: Option<&'a str>,
+            _cancel: Option<CancellationToken>,
+        ) -> opencode::BoxFuture<'a, String> {
+            Box::pin(async { String::new() })
+        }
+
+        fn classify_route<'a>(
+            &'a self,
+            _text: &'a str,
+            _original: &'a str,
+            _is_follow_up: bool,
+            _cancel: Option<CancellationToken>,
+        ) -> opencode::BoxFuture<'a, Option<RouteResult>> {
+            Box::pin(async { None })
+        }
+    }
+
     struct DelayedBackend {
         calls: std::sync::atomic::AtomicUsize,
         started: tokio::sync::Notify,
@@ -2509,6 +3511,250 @@ mod tests {
         ) -> opencode::BoxFuture<'a, Option<RouteResult>> {
             Box::pin(async { None })
         }
+    }
+
+    #[test]
+    fn extracts_longest_completed_sentence_prefix() {
+        assert_eq!(
+            extract_completed_sentence_prefix(
+                "О, давай попробуем кстати. Диктовка работает довольно хорошо."
+            ),
+            Some("О, давай попробуем кстати.")
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix(
+                "О, давай попробуем кстати. Диктовка работает. Продолжай делать это."
+            ),
+            Some("О, давай попробуем кстати. Диктовка работает.")
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("О, давай попробуем кстати."),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("О, давай попробуем кстати. Диктовка"),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("Подожди... давай посмотрим ещё"),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("Открой файл main.rs и проверь код"),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("Да. Продолжай делать это."),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("Открой https://example.com/a.b и проверь код"),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("Свяжитесь с проф. Ивановым завтра"),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("Please ask Dr. Smith tomorrow"),
+            None
+        );
+        assert_eq!(
+            extract_completed_sentence_prefix("Подожди… давай посмотрим ещё"),
+            None
+        );
+    }
+
+    #[test]
+    fn combine_translations_strips_echoed_clipped_previous_english() {
+        let prefix = (1..=30)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clipped = (6..=30)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let tail = format!("{clipped} continues here");
+        assert_eq!(
+            combine_translations(&prefix, &tail, ""),
+            format!("{prefix} continues here")
+        );
+    }
+
+    #[test]
+    fn combine_translations_strips_echoed_slash_command() {
+        assert_eq!(
+            combine_translations("Open the file.", "/review Next step.", "/review"),
+            "Open the file. Next step."
+        );
+        assert_eq!(
+            combine_translations("Open the file.", "/review", "/review"),
+            "Open the file."
+        );
+    }
+
+    #[test]
+    fn en_prompt_input_keeps_only_last_25_words_of_previous_english() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = EditorService::new(
+            EditorConfig::default(),
+            EditorPaths::from_app_data(dir.path()),
+            SecretStore::memory(),
+        );
+        let previous = (1..=30)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (prompt, _, _) =
+            service.build_en_prompt_input_with_prev("Черновик", None, Some(&previous));
+        assert!(prompt.contains("[Previous English: w6 w7"));
+        assert!(!prompt.contains(" w5 "));
+        assert!(prompt.ends_with("\nЧерновик"));
+    }
+
+    #[test]
+    fn en_prompt_input_redacts_previous_english_before_clipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = EditorService::new(
+            EditorConfig::default(),
+            EditorPaths::from_app_data(dir.path()),
+            SecretStore::memory(),
+        );
+        service.redact_secrets.store(true, Ordering::SeqCst);
+        let token = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut words = vec!["Bearer".to_string(), token.to_string()];
+        words.extend((1..=24).map(|i| format!("w{i}")));
+        let previous = words.join(" ");
+        let (prompt, _, _) =
+            service.build_en_prompt_input_with_prev("Черновик", None, Some(&previous));
+        assert!(
+            !prompt.contains(token),
+            "secret token leaked into prompt: {prompt}"
+        );
+        assert!(prompt.contains("[Previous English: __SECRET_0__ w1"));
+    }
+
+    #[test]
+    fn speculative_key_trims_horizontal_space_and_one_trailing_punctuation() {
+        assert_eq!(
+            normalize_speculative_text("  \tХочу ускорить. \t"),
+            "Хочу ускорить"
+        );
+        assert_eq!(
+            normalize_speculative_text("Хочу ускорить,"),
+            "Хочу ускорить"
+        );
+        assert_eq!(
+            normalize_speculative_text("Хочу   ускорить"),
+            "Хочу   ускорить",
+            "internal whitespace stays verbatim"
+        );
+        assert_eq!(
+            normalize_speculative_text("строка1\nстрока2."),
+            "строка1\nстрока2",
+            "newlines stay verbatim"
+        );
+        assert_ne!(
+            normalize_speculative_text("open /tmp/Build"),
+            normalize_speculative_text("open /tmp/build"),
+            "case is significant"
+        );
+        assert_eq!(normalize_speculative_text("Wait..."), "Wait...");
+        assert_ne!(
+            normalize_speculative_text("Wait..."),
+            normalize_speculative_text("Wait"),
+            "ellipsis must not collapse to the bare word"
+        );
+        assert_ne!(
+            normalize_speculative_text("Хочу ускорить?"),
+            "Хочу ускорить"
+        );
+        assert_ne!(
+            normalize_speculative_text("Хочу ускорить!"),
+            "Хочу ускорить"
+        );
+    }
+
+    #[tokio::test]
+    async fn speculative_result_only_populates_edit_cache_for_exact_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(CountingBackend::new("Cleaned logs."));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("clear".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+
+        service.speculative_rewrite("Ну проверь логи").await;
+        assert_eq!(backend.calls(), 1);
+
+        let out = service
+            .edit("Ну проверь логи.", "clear", &mut HashMap::new())
+            .await;
+        assert_eq!(out, "Cleaned logs.");
+        assert_eq!(backend.calls(), 1, "normalized key still hits speculative");
+        assert!(
+            service
+                .edit_cache
+                .get("clear", "Ну проверь логи.")
+                .is_none(),
+            "result produced for a different source text must not enter edit_cache"
+        );
+
+        let out = service
+            .edit("Ну проверь логи.", "clear", &mut HashMap::new())
+            .await;
+        assert_eq!(out, "Cleaned logs.");
+        assert_eq!(
+            backend.calls(),
+            2,
+            "draft with different source text was not cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn speculative_rewrite_matches_trailing_period_but_not_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(CountingBackend::new("I want to speed things up."));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("en_prompt".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+
+        service.speculative_rewrite("Хочу ускорить").await;
+        assert_eq!(backend.calls(), 1);
+
+        let out = service
+            .edit("Хочу ускорить.", "en_prompt", &mut HashMap::new())
+            .await;
+        assert_eq!(out, "I want to speed things up.");
+        assert_eq!(backend.calls(), 1);
+
+        let out = service
+            .edit("Хочу ускорить?", "en_prompt", &mut HashMap::new())
+            .await;
+        assert_eq!(out, "I want to speed things up.");
+        assert_eq!(
+            backend.calls(),
+            2,
+            "a question mark changes the sentence type and must miss the speculative cache"
+        );
     }
 
     #[tokio::test]
@@ -2785,5 +4031,239 @@ mod tests {
             .await
             .expect_err("unavailable backend must fail closed");
         assert!(err.contains("not enabled"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn incremental_sentence_prefix_stitches_only_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(ScriptedBackend::new(&[
+            "Okay, let's try it, by the way.",
+            "Dictation works fast.",
+        ]));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("en_prompt".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+
+        service
+            .speculative_sentence_prefix("О, давай попробуем кстати.")
+            .await;
+        let out = service
+            .edit(
+                "О, давай попробуем кстати. Диктовка работает быстро.",
+                "en_prompt",
+                &mut HashMap::new(),
+            )
+            .await;
+        assert_eq!(out, "Okay, let's try it, by the way. Dictation works fast.");
+        let inputs = backend.inputs();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0], "О, давай попробуем кстати.");
+        assert!(inputs[1].contains("[Previous English: Okay, let's try it, by the way.]"));
+        assert!(inputs[1].contains("Диктовка работает быстро."));
+        assert!(!inputs[1].contains("попробуем"));
+        assert!(service
+            .incremental_prefix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn incremental_sentence_prefix_misses_when_earlier_words_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(ScriptedBackend::new(&[
+            "Okay, let's try it, by the way.",
+            "Okay, let's try something else. Dictation works fast.",
+        ]));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("en_prompt".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+
+        service
+            .speculative_sentence_prefix("О, давай попробуем кстати.")
+            .await;
+        let out = service
+            .edit(
+                "О, давай попробуем другое. Диктовка работает быстро.",
+                "en_prompt",
+                &mut HashMap::new(),
+            )
+            .await;
+        assert_eq!(out, "Okay, let's try something else. Dictation works fast.");
+        let inputs = backend.inputs();
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs[1].contains("О, давай попробуем другое. Диктовка работает быстро."));
+        assert!(!inputs[1].contains("[Previous English:"));
+    }
+
+    #[tokio::test]
+    async fn incremental_sentence_prefix_does_not_evict_longer_ready_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(ScriptedBackend::new(&["Longer prefix translation."]));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("en_prompt".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+        service
+            .speculative_sentence_prefix("О, давай попробуем кстати.")
+            .await;
+        service.speculative_sentence_prefix("О, давай").await;
+        assert_eq!(backend.inputs().len(), 1);
+        let guard = service
+            .incremental_prefix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(IncrementalPrefixState::Ready { key, .. }) => {
+                assert_eq!(key.prefix_text, "О, давай попробуем кстати.");
+            }
+            _ => panic!("expected ready incremental prefix"),
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_incremental_prefix_is_not_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(ScriptedBackend::truncated(&[
+            "Okay, let's try it, by the way.",
+            "Full draft translation.",
+        ]));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("en_prompt".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+        service
+            .speculative_sentence_prefix("О, давай попробуем кстати.")
+            .await;
+        assert!(service
+            .incremental_prefix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
+        let out = service
+            .edit(
+                "О, давай попробуем кстати. Диктовка работает быстро.",
+                "en_prompt",
+                &mut HashMap::new(),
+            )
+            .await;
+        assert_eq!(out, "Full draft translation.");
+        let inputs = backend.inputs();
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs[1].contains("О, давай попробуем кстати. Диктовка работает быстро."));
+    }
+
+    #[tokio::test]
+    async fn incremental_tail_failure_falls_back_to_full_draft_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(ScriptedBackend::failing_at(
+            &["Okay, let's try it, by the way.", "Full draft translation."],
+            1,
+        ));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("en_prompt".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+        service
+            .speculative_sentence_prefix("О, давай попробуем кстати.")
+            .await;
+        let out = service
+            .edit(
+                "О, давай попробуем кстати. Диктовка работает быстро.",
+                "en_prompt",
+                &mut HashMap::new(),
+            )
+            .await;
+        assert_eq!(out, "Full draft translation.");
+        let inputs = backend.inputs();
+        assert_eq!(inputs.len(), 3);
+        assert!(inputs[2].contains("О, давай попробуем кстати. Диктовка работает быстро."));
+    }
+
+    #[tokio::test]
+    async fn cancel_speculative_clears_incremental_prefix_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = EditorPaths::from_app_data(dir.path());
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let backend = Arc::new(DelayedBackend::new("Okay, let's try it, by the way."));
+        let mut service = EditorService::new(
+            EditorConfig {
+                post_process_backend: Some("opencode".into()),
+                post_process_mode: Some("en_prompt".into()),
+                ..EditorConfig::default()
+            },
+            paths,
+            SecretStore::memory(),
+        );
+        service.backend = backend.clone();
+        let service = Arc::new(service);
+
+        let svc_bg = Arc::clone(&service);
+        let task = tokio::spawn(async move {
+            svc_bg
+                .speculative_sentence_prefix("О, давай попробуем кстати.")
+                .await;
+        });
+        backend.started.notified().await;
+        assert!(service
+            .incremental_prefix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some());
+        service.cancel_speculative();
+        assert!(service
+            .incremental_prefix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
+        backend.release.notify_one();
+        task.await.unwrap();
+        assert!(service
+            .incremental_prefix
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
     }
 }
